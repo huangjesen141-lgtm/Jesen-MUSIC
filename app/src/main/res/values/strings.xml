@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Jesen\'MUSIC</string>
+    <string name="widget_description">Jesen\'MUSIC 播放控制</string>
+    <string name="widget_default_title">Jesen\'MUSIC</string>
+    <string name="widget_idle_hint">打开应用开始播放</string>
+</resources>

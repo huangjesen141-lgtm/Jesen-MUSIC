@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="WidgetControl">
+        <item name="android:layout_width">44dp</item>
+        <item name="android:layout_height">36dp</item>
+        <item name="android:background">#18FFFFFF</item>
+        <item name="android:gravity">center</item>
+        <item name="android:textColor">#CCFFFFFF</item>
+        <item name="android:textSize">20sp</item>
+        <item name="android:textStyle">bold</item>
+    </style>
+    <style name="WidgetControl.Primary" parent="WidgetControl">
+        <item name="android:background">#3300F5D4</item>
+        <item name="android:textColor">#FF9CFFDF</item>
+    </style>
+</resources>

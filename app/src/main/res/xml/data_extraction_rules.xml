@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Block cloud/device transfer of encrypted AI keys and NetEase session material. -->
+<data-extraction-rules>
+    <cloud-backup>
+        <exclude domain="sharedpref" path="secure_ai_config.xml" />
+        <exclude domain="sharedpref" path="netease_session.xml" />
+    </cloud-backup>
+    <device-transfer>
+        <exclude domain="sharedpref" path="secure_ai_config.xml" />
+        <exclude domain="sharedpref" path="netease_session.xml" />
+    </device-transfer>
+</data-extraction-rules>

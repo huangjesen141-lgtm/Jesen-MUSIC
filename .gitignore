@@ -1,0 +1,56 @@
+# Gradle / IDE / local tooling
+.gradle/
+.idea/
+.kotlin/
+.agents/
+.codex/
+*.iml
+captures/
+local.properties
+
+# Build outputs
+build/
+**/build/
+*.apk
+*.aab
+*.ap_
+*.dex
+*.class
+.cxx/
+
+# Signing / secrets (never commit)
+*.jks
+*.keystore
+*.pem
+*.p12
+*.key
+.env
+.env.*
+secrets.*
+**/google-services.json
+**/service-account*.json
+
+# Logs & emulator noise
+*.log
+emulator-debug/
+mcps/
+
+# Root-level UI dumps / adb captures / local notes (not source)
+/*.png
+/*.xml
+/*.txt
+findings.md
+progress.md
+task_plan.md
+
+# One-off local scripts
+_gen_icon.py
+_find_*.py
+_parse_*.py
+_ui_*.py
+parse_ui.py
+
+# OS junk
+.DS_Store
+Thumbs.db
+desktop.ini

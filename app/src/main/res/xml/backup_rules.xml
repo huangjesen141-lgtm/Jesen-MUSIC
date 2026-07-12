@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Legacy full-backup rules (API < 31). Keep secrets off ADB/cloud backup. -->
+<full-backup-content>
+    <exclude domain="sharedpref" path="secure_ai_config.xml" />
+    <exclude domain="sharedpref" path="netease_session.xml" />
+</full-backup-content>
