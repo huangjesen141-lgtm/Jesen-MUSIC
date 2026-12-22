@@ -2,12 +2,13 @@ package com.mineradio.android.player
 
 import android.content.Context
 import android.content.Intent
-import android.net.Uri
+import android.util.Log
 import androidx.core.content.ContextCompat
 import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MediaMetadata
+import androidx.media3.common.PlaybackException
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.ExoPlayer
@@ -22,6 +23,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 import java.util.concurrent.CopyOnWriteArrayList
 
@@ -71,6 +75,7 @@ object PlaybackEngine {
     private var quality: String = AudioQuality.DEFAULT.apiLevel
 
     private var playJob: Job? = null
+    private var artworkJob: Job? = null
     private var sleepTimerJob: Job? = null
     private var suppressEndedAdvance = false
     private var listenerAttached = false
@@ -79,6 +84,7 @@ object PlaybackEngine {
     private var songUrlInfo: SongUrlInfo? = null
     private var lyrics: List<LyricLine> = emptyList()
     private var error: String? = null
+    private var transportError: String? = null
     private var pendingSong: Song? = null
     private var playbackMode: PlaybackMode = PlaybackMode.SEQUENTIAL
     private var notice: String? = null
@@ -92,15 +98,41 @@ object PlaybackEngine {
 
         override fun onPlaybackStateChanged(playbackState: Int) {
             notifyTransport()
-            if (playbackState == Player.STATE_ENDED && !suppressEndedAdvance) {
+            if (playbackState == Player.STATE_READY && transportError != null) {
+                transportError = null
+                publishSnapshot()
+            }
+            if (playbackState == Player.STATE_ENDED && !suppressEndedAdvance && pendingSong == null) {
                 onTrackEnded()
             }
         }
 
-        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+        override fun onPositionDiscontinuity(
+            oldPosition: Player.PositionInfo,
+            newPosition: Player.PositionInfo,
+            reason: Int,
+        ) {
+            AudioBeatAnalyzer.shared.invalidate()
             notifyTransport()
         }
+
+        override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
+            AudioBeatAnalyzer.shared.invalidate()
+            notifyTransport()
+        }
+
+        override fun onPlayerError(playbackError: PlaybackException) {
+            // Do not put signed stream URLs or exception text in logs or the public UI.
+            Log.w("PlaybackEngine", "ExoPlayer ${playbackError.errorCodeName}, cause=${playbackError.cause?.javaClass?.simpleName}")
+            val selected = playQueue.current() ?: return
+            if (pendingSong != null || playerOrNull()?.currentMediaItem?.mediaId != selected.mediaId) return
+            transportError = playbackFailureMessage(playbackError.errorCode)
+            error = null
+            publishSnapshot()
+        }
     }
+
+    private val Song.mediaId: String get() = "$provider:$id"
 
     fun player(context: Context): ExoPlayer {
         ensureInitialized(context)
@@ -110,7 +142,6 @@ object PlaybackEngine {
     fun ensureInitialized(context: Context) {
         val app = context.applicationContext
         appContext = app
-        BeatMapHub.ensureInitialized(app)
         if (!prefsLoaded) {
             val prefs = app.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
             val savedMode = prefs.getString(KEY_MODE, PlaybackMode.SEQUENTIAL.name)
@@ -190,7 +221,7 @@ object PlaybackEngine {
         pendingSong = pendingSong,
         songUrlInfo = songUrlInfo,
         lyrics = lyrics,
-        error = error,
+        error = transportError ?: error,
         quality = quality,
         canSkipNext = when (playbackMode) {
             PlaybackMode.SHUFFLE -> playQueue.size > 1
@@ -334,16 +365,26 @@ object PlaybackEngine {
 
     fun playPause() {
         val p = playerOrNull() ?: return
+        if (pendingSong != null) return
         if (p.isPlaying) {
             p.pause()
         } else {
+            val selected = playQueue.current() ?: return
+            if (needsFreshStream(
+                    selected.mediaId, p.currentMediaItem?.mediaId, p.playbackState,
+                    p.playerError != null || transportError != null, songUrlInfo?.playable == true,
+                )
+            ) {
+                resolveAndApply(playQueue.index, commitOnlyOnSuccess = false)
+                return
+            }
+            if (error != null) {
+                error = null
+                publishSnapshot()
+            }
             // Media3 stays in STATE_ENDED after the last sample; play() alone does not restart.
             if (p.playbackState == Player.STATE_ENDED) {
                 p.seekTo(0)
-            }
-            if (p.mediaItemCount == 0) {
-                notifyTransport()
-                return
             }
             p.play()
             ensurePlaybackService()
@@ -408,11 +449,14 @@ object PlaybackEngine {
         }
         if (after == null) {
             playJob?.cancel()
+            artworkJob?.cancel()
+            transportError = null
             pendingSong = null
             songUrlInfo = null
             lyrics = emptyList()
             error = null
-            BeatMapHub.clear()
+            notice = null
+            AudioBeatAnalyzer.shared.invalidate()
             playerOrNull()?.let {
                 suppressEndedAdvance = true
                 try {
@@ -489,6 +533,7 @@ object PlaybackEngine {
         playJob = scope.launch {
             pendingSong = song
             error = null
+            transportError = null
             if (!commitOnlyOnSuccess) {
                 // already committed by setQueue
                 songUrlInfo = null
@@ -498,6 +543,7 @@ object PlaybackEngine {
 
             val api = MineradioApi(ctx)
             val songUrl = runCatching { api.songUrl(song, quality) }
+                .also { ensureActive() }
                 .fold(
                     onSuccess = { it },
                     onFailure = { err ->
@@ -533,7 +579,7 @@ object PlaybackEngine {
                 )
             ) {
                 is PlayUrlOutcome.Failed -> {
-                    songUrlInfo = songUrl
+                    if (!commitOnlyOnSuccess) songUrlInfo = songUrl
                     error = outcome.message
                     pendingSong = null
                     if (commitOnlyOnSuccess) {
@@ -554,16 +600,10 @@ object PlaybackEngine {
                     }
                     songUrlInfo = songUrl
                     error = null
-                    pendingSong = null
                     notice = buildReadyNotice(songUrl)
                     loadLyrics(api, song)
+                    pendingSong = null
                     applyMediaAndPlay(ctx, song, outcome.url)
-                    // Offline beatmap pre-analysis (cache → MediaCodec decode).
-                    BeatMapHub.request(
-                        context = ctx,
-                        key = "${song.provider}:${song.id}",
-                        url = outcome.url,
-                    )
                     publishSnapshot()
                 }
             }
@@ -591,7 +631,7 @@ object PlaybackEngine {
             )
         }.getOrElse {
             LyricParser.parseBest("", "", fallbackText(song))
-        }
+        }.also { currentCoroutineContext().ensureActive() }
     }
 
     private fun applyMediaAndPlay(context: Context, song: Song, url: String) {
@@ -601,21 +641,41 @@ object PlaybackEngine {
             val metadata = MediaMetadata.Builder()
                 .setTitle(song.name)
                 .setArtist(song.artist)
-                .setArtworkUri(song.cover.takeIf { it.isNotBlank() }?.let { Uri.parse(it) })
                 .build()
             val item = MediaItem.Builder()
                 .setUri(url)
-                .setMediaId("${song.provider}:${song.id}")
+                .setMediaId(song.mediaId)
                 .setMediaMetadata(metadata)
                 .build()
             p.setMediaItem(item)
             p.prepare()
             p.playWhenReady = true
             ensurePlaybackService()
+            updateSessionArtwork(context, p, item, song.cover)
         } finally {
             suppressEndedAdvance = false
         }
         notifyTransport()
+    }
+
+    private fun updateSessionArtwork(context: Context, player: ExoPlayer, item: MediaItem, cover: String) {
+        artworkJob?.cancel()
+        artworkJob = scope.launch {
+            try {
+                val bytes = sessionArtwork(context, cover) ?: return@launch
+                ensureActive()
+                // Metadata-only replacement keeps the same stream, playback position and queue.
+                if (player.currentMediaItem != item || player.playerError != null) return@launch
+                val metadata = item.mediaMetadata.buildUpon()
+                    .setArtworkData(bytes, MediaMetadata.PICTURE_TYPE_FRONT_COVER)
+                    .build()
+                player.replaceMediaItem(player.currentMediaItemIndex, item.buildUpon().setMediaMetadata(metadata).build())
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                Log.w("PlaybackEngine", "Session artwork unavailable: ${failure.javaClass.simpleName}")
+            }
+        }
     }
 
     private fun ensurePlaybackService() {

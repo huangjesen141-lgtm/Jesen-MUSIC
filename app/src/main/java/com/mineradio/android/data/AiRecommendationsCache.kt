@@ -22,7 +22,7 @@ internal class AiRecommendationsCache(context: Context) {
                             id = o.getString("id"),
                             name = o.getString("name"),
                             artist = o.optString("artist"),
-                            cover = o.optString("cover"),
+                            cover = MineradioApi.normalizeImageUrl(o.optString("cover")),
                             provider = o.optString("provider", "netease"),
                             recommendationReason = o.optString("reason"),
                         ),
@@ -51,7 +51,7 @@ internal class AiRecommendationsCache(context: Context) {
                     .put("id", song.id)
                     .put("name", song.name)
                     .put("artist", song.artist)
-                    .put("cover", song.cover)
+                    .put("cover", MineradioApi.normalizeImageUrl(song.cover))
                     .put("provider", song.provider)
                     .put("reason", song.recommendationReason),
             )

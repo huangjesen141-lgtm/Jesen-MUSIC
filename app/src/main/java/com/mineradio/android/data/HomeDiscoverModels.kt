@@ -1,14 +1,16 @@
 package com.mineradio.android.data
 
-/** Snapshot for the home discovery section (aligned with Win `/api/discover/home`). */
+/** Sections are cached independently for the current account. */
 data class HomeDiscover(
-    val loggedIn: Boolean = false,
     val dailySongs: List<Song> = emptyList(),
     val privateFmSongs: List<Song> = emptyList(),
     val recommendPlaylists: List<Playlist> = emptyList(),
-    val loading: Boolean = false,
-    val loaded: Boolean = false,
-    val error: String? = null,
+    val dailyLoaded: Boolean = false,
+    val dailyLoading: Boolean = false,
+    val fmLoaded: Boolean = false,
+    val fmLoading: Boolean = false,
+    val playlistsLoaded: Boolean = false,
+    val playlistsLoading: Boolean = false,
 )
 
 data class WeatherSnapshot(

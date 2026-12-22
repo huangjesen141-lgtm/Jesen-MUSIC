@@ -1,5 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
-<!-- All network endpoints used by this app are HTTPS (NetEase + DeepSeek). -->
+<!-- API endpoints (NetEase auth/API, DeepSeek, Open-Meteo) remain strictly HTTPS.
+     Only NetEase public media CDN (music.126.net) permits cleartext audio fallback. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="true">music.126.net</domain>
+    </domain-config>
 </network-security-config>

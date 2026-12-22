@@ -178,6 +178,7 @@ class WeatherRadioClient(
             Regex("翻自|翻唱|cover|remix|伴奏|纯音乐|白噪音|助眠|asmr"),
         )
         private val sharedClient = OkHttpClient.Builder()
+            .followSslRedirects(false)
             .connectTimeout(10, TimeUnit.SECONDS)
             .readTimeout(15, TimeUnit.SECONDS)
             .build()

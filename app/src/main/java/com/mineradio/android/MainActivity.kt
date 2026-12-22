@@ -12,7 +12,6 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.activity.viewModels
 import androidx.core.content.ContextCompat
-import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandVertically
@@ -47,13 +46,14 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
-import androidx.compose.foundation.verticalScroll
+import androidx.compose.foundation.layout.imePadding
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.Logout
@@ -75,10 +75,9 @@ import androidx.compose.material.icons.rounded.Home
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.MoreVert
-import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.GraphicEq
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Radio
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Settings
@@ -93,12 +92,11 @@ import androidx.compose.material.icons.rounded.RepeatOne
 import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
-import androidx.compose.material.icons.rounded.VolumeUp
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
-import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -133,7 +131,12 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import android.media.AudioManager
 import coil.compose.AsyncImage
-import com.mineradio.android.data.ListenRecord
+import coil.request.ImageRequest
+import coil.size.Precision
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.unit.Dp
+import com.mineradio.android.player.showStage
+import com.mineradio.android.data.MineradioApi.Companion.normalizeImageUrl
 import com.mineradio.android.data.Playlist
 import com.mineradio.android.data.Song
 import com.mineradio.android.player.AudioQuality
@@ -141,11 +144,9 @@ import com.mineradio.android.player.MineradioUiState
 import com.mineradio.android.player.MineradioViewModel
 import com.mineradio.android.player.AppPage
 import com.mineradio.android.player.PlaybackMode
-import com.mineradio.android.data.VisualPreset
-import com.mineradio.android.data.VisualQuality
+import com.mineradio.android.data.RhythmMode
 import com.mineradio.android.ui.LyricsStage
 import com.mineradio.android.ui.MineradioTheme
-import com.mineradio.android.ui.VisualConsolePanel
 import kotlinx.coroutines.delay
 
 private val AccentCyan = Color(0xFF00F5D4)
@@ -168,22 +169,7 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun MineradioApp(viewModel: MineradioViewModel) {
     val state = viewModel.uiState
-    val focusManager = LocalFocusManager.current
     val context = LocalContext.current
-    val lifecycleOwner = LocalLifecycleOwner.current
-    fun clearInputFocus() {
-        focusManager.clearFocus(force = true)
-    }
-
-    val cameraPermissionLauncher = rememberLauncherForActivityResult(
-        ActivityResultContracts.RequestPermission(),
-    ) { granted ->
-        if (granted) {
-            viewModel.setCameraGestureEnabled(true, lifecycleOwner)
-        } else {
-            viewModel.setCameraGestureEnabled(false)
-        }
-    }
     var notificationsGranted by remember { mutableStateOf(notificationPermissionGranted(context)) }
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission(),
@@ -200,41 +186,17 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
             notificationsGranted = notificationPermissionGranted(context)
         }
     }
-    fun requestCameraForGesture() {
-        when {
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-                PackageManager.PERMISSION_GRANTED -> {
-                viewModel.setCameraGestureEnabled(true, lifecycleOwner)
-            }
-            else -> cameraPermissionLauncher.launch(Manifest.permission.CAMERA)
-        }
-    }
-    // Resume camera pipeline if user left gesture on (after process death prefs restore).
-    LaunchedEffect(state.visualFx.cameraGesture, lifecycleOwner) {
-        if (state.visualFx.cameraGesture &&
-            ContextCompat.checkSelfPermission(context, Manifest.permission.CAMERA) ==
-            PackageManager.PERMISSION_GRANTED
-        ) {
-            viewModel.setCameraGestureEnabled(true, lifecycleOwner)
-        }
-    }
 
     // Android system / side-swipe back: every secondary layer is handled in ViewModel.handleBackPress.
-    // Sub-pages (login/AI/settings), sheets, queue, visual console, library, playlist/search lists, discover.
     val systemBackEnabled = state.page != AppPage.HOME ||
         state.trackDetailSong != null ||
         state.collectSong != null ||
         state.queueOpen ||
-        state.visualConsoleOpen ||
         state.libraryOpen ||
         state.results.isNotEmpty() ||
         state.searching ||
-        (state.discoverOpen && state.currentSong != null)
-    BackHandler(enabled = systemBackEnabled) {
-        if (!viewModel.handleBackPress()) {
-            // No overlay left — allow Activity default (finish / exit).
-        }
-    }
+        state.discoverOpen
+    BackHandler(enabled = systemBackEnabled) { viewModel.handleBackPress() }
 
     // Auto-dismiss short status toasts.
     LaunchedEffect(state.statusMessage) {
@@ -245,13 +207,8 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
     }
 
     // Immersive: soft-hide chrome after idle while on pure main stage + playing.
-    val pureStage = state.page == AppPage.HOME &&
-        !state.discoverOpen &&
-        !state.libraryOpen &&
-        state.results.isEmpty() &&
-        !state.searching &&
+    val pureStage = state.showStage &&
         !state.queueOpen &&
-        !state.visualConsoleOpen &&
         state.collectSong == null &&
         state.trackDetailSong == null
     LaunchedEffect(
@@ -261,7 +218,6 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
         pureStage,
         state.currentSong?.id,
         state.queueOpen,
-        state.visualConsoleOpen,
         state.collectSong,
         state.trackDetailSong,
     ) {
@@ -271,13 +227,10 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
         }
     }
 
-    val showChrome = state.controlsVisible || !state.immersiveMode || !pureStage
+    val showChrome = state.controlsVisible || !state.immersiveMode || !pureStage || state.playbackError != null
 
     Box(Modifier.fillMaxSize().background(Color.Black)) {
-        LyricsStage(
-            state = state,
-            modifier = Modifier.fillMaxSize(),
-        )
+        if (state.showStage) LyricsStage(state = state, modifier = Modifier.fillMaxSize())
         // Stage tap toggles chrome in immersive mode (does not steal panel clicks — full-size under chrome).
         if (state.immersiveMode && pureStage) {
             Box(
@@ -291,91 +244,15 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
             )
         }
         when (state.page) {
-            AppPage.HOME -> {
-                // Discover can stay open while music plays; top "发现" reopens it after a track starts.
-                // Hide discover while library / playlist tracks / in-flight list load are showing.
-                val showDiscover = state.discoverOpen &&
-                    !state.libraryOpen &&
-                    state.results.isEmpty() &&
-                    !state.searching
-                // Search lives on discover / results only — pure main stage keeps chrome minimal.
-                val showSearch = showDiscover || state.results.isNotEmpty() || state.searching
-                val topChrome = if (showSearch) 132.dp else 64.dp
-                val overlayTop = if (showDiscover) 220.dp else topChrome
-                AnimatedVisibility(
+            AppPage.HOME -> when {
+                state.discoverOpen -> DiscoverPage(state, viewModel)
+                state.currentSong == null -> ListeningHome(state, viewModel)
+                else -> AnimatedVisibility(
                     visible = showChrome,
                     enter = fadeIn() + slideInVertically { -it / 3 },
                     exit = fadeOut() + slideOutVertically { -it / 3 },
                     modifier = Modifier.align(Alignment.TopCenter),
-                ) {
-                    TopPanel(
-                        state = state,
-                        showSearch = showSearch,
-                        onQueryChange = viewModel::setQuery,
-                        onSearch = { clearInputFocus(); viewModel.search() },
-                        onLogin = { clearInputFocus(); viewModel.openLoginPage() },
-                        onLibrary = { clearInputFocus(); viewModel.loadPlaylists() },
-                        onAi = { clearInputFocus(); viewModel.openAiPage() },
-                        onDiscover = { clearInputFocus(); viewModel.openDiscover() },
-                        onToggleImmersive = viewModel::toggleImmersiveMode,
-                        onVisual = { clearInputFocus(); viewModel.openVisualConsole() },
-                        onSettings = { clearInputFocus(); viewModel.openSettingsPage() },
-                        modifier = Modifier
-                            .statusBarsPadding()
-                            .padding(horizontal = 14.dp, vertical = 12.dp),
-                    )
-                }
-                if (showDiscover) {
-                    HomeDiscoverSection(
-                        state = state,
-                        onAi = { clearInputFocus(); viewModel.openAiPage() },
-                        onDailyPlay = { clearInputFocus(); viewModel.playDailyRecommend() },
-                        onDailyList = { clearInputFocus(); viewModel.openDailyAsList() },
-                        onPrivateRadio = { clearInputFocus(); viewModel.playPrivateRadio() },
-                        onWeatherRadio = { clearInputFocus(); viewModel.playWeatherRadio() },
-                        onRefreshDiscover = { clearInputFocus(); viewModel.loadHomeDiscover(force = true) },
-                        onRefreshWeather = { clearInputFocus(); viewModel.loadWeatherRadio(force = true) },
-                        onOpenPlaylist = { clearInputFocus(); viewModel.openPlaylist(it) },
-                        onPlayRecent = { clearInputFocus(); viewModel.playRecent(it) },
-                        onDismissGuide = viewModel::dismissHomeGuide,
-                        onClose = if (state.currentSong != null) {
-                            { clearInputFocus(); viewModel.closeDiscover() }
-                        } else {
-                            null
-                        },
-                        modifier = Modifier
-                            .align(Alignment.TopCenter)
-                            .statusBarsPadding()
-                            .padding(top = topChrome, start = 14.dp, end = 14.dp, bottom = 110.dp)
-                            .fillMaxWidth(),
-                    )
-                }
-                if (state.libraryOpen) PlaylistPanel(
-                    state = state,
-                    onOpen = { clearInputFocus(); viewModel.openPlaylist(it) },
-                    onBack = { clearInputFocus(); viewModel.closeLibrary() },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = overlayTop, start = 14.dp, end = 14.dp)
-                        .fillMaxWidth(),
-                ) else if (state.results.isNotEmpty() || state.searching) SearchResults(
-                    state = state,
-                    onPlay = { song -> clearInputFocus(); viewModel.play(song, sourceQueue = state.results) },
-                    onPlayAll = { clearInputFocus(); viewModel.playAllResults() },
-                    onShufflePlay = { clearInputFocus(); viewModel.shufflePlayResults() },
-                    onPlayNext = { song -> clearInputFocus(); viewModel.queuePlayNext(song) },
-                    onAppend = { song -> clearInputFocus(); viewModel.queueAppend(song) },
-                    onCollect = { song -> clearInputFocus(); viewModel.openCollect(song) },
-                    onLike = { song -> clearInputFocus(); viewModel.toggleLike(song) },
-                    onDetail = { song -> clearInputFocus(); viewModel.openTrackDetail(song) },
-                    onBack = { clearInputFocus(); viewModel.clearHomeOverlays() },
-                    modifier = Modifier
-                        .align(Alignment.TopCenter)
-                        .statusBarsPadding()
-                        .padding(top = overlayTop, start = 14.dp, end = 14.dp)
-                        .fillMaxWidth(),
-                )
+                ) { StageToolbar(state, viewModel) }
             }
             AppPage.LOGIN -> {
                 LoginPage(
@@ -410,8 +287,7 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
                     onQuality = viewModel::setPreferredQuality,
                     onSleepTimer = viewModel::setSleepTimer,
                     onCancelSleepTimer = viewModel::cancelSleepTimer,
-                    onVisualPreset = viewModel::setVisualPreset,
-                    onVisualQuality = viewModel::setVisualQuality,
+                    onRhythmMode = viewModel::setRhythmMode,
                     onAiKeyChange = viewModel::setAiApiKeyDraft,
                     onAiModelChange = viewModel::setAiModel,
                     onSaveAi = viewModel::saveAiConfig,
@@ -421,7 +297,7 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
             }
         }
         // Trial / restriction / quality-downgrade banner (Win trial-banner equivalent).
-        if (showChrome && state.playbackNotice != null && state.page == AppPage.HOME) {
+        if (showChrome && state.playbackNotice != null && state.showStage) {
             TrialNoticeBanner(
                 message = state.playbackNotice.orEmpty(),
                 trial = state.playback.trial,
@@ -437,8 +313,7 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
                     .padding(top = 72.dp, start = 16.dp, end = 16.dp),
             )
         }
-        // Dim stage while dock drawer / visual console / sheets are open.
-        if (showChrome && (state.queueOpen || state.visualConsoleOpen)) {
+        if (showChrome && state.queueOpen) {
             Box(
                 Modifier
                     .fillMaxSize()
@@ -446,10 +321,7 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
                     .clickable(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null,
-                        onClick = {
-                            if (state.visualConsoleOpen) viewModel.closeVisualConsole()
-                            else viewModel.closeQueuePanel()
-                        },
+                        onClick = viewModel::closeQueuePanel,
                     ),
             )
         }
@@ -486,9 +358,9 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
                     .fillMaxWidth(),
             )
         }
-        // Dock first (under visual console). Queue drawer is part of the dock surface.
         AnimatedVisibility(
-            visible = showChrome && !state.visualConsoleOpen,
+            visible = state.showStage && showChrome &&
+                state.collectSong == null && state.trackDetailSong == null,
             enter = fadeIn() + slideInVertically { it / 2 },
             exit = fadeOut() + slideOutVertically { it / 2 },
             modifier = Modifier.align(Alignment.BottomCenter),
@@ -512,74 +384,12 @@ private fun MineradioApp(viewModel: MineradioViewModel) {
                 onCollectSong = viewModel::openCollect,
                 onQuality = viewModel::setPreferredQuality,
                 onToggleImmersive = viewModel::toggleImmersiveMode,
-                onVisual = viewModel::openVisualConsole,
                 onCloseQueue = viewModel::closeQueuePanel,
-                compact = (state.page != AppPage.HOME || state.immersiveMode && pureStage) && !state.queueOpen,
+                compact = state.immersiveMode && pureStage,
                 modifier = Modifier
                     .navigationBarsPadding()
                     .padding(14.dp),
             )
-        }
-        // Visual console MUST paint after the dock so it is not covered / unclickable.
-        if (state.visualConsoleOpen) {
-            val screenH = LocalConfiguration.current.screenHeightDp.dp
-            VisualConsolePanel(
-                settings = state.visualFx,
-                onClose = viewModel::closeVisualConsole,
-                onPreset = viewModel::setVisualPreset,
-                onQuality = viewModel::setVisualQuality,
-                onColorMode = viewModel::setVisualColorMode,
-                onToggleParticles = viewModel::toggleVisualParticles,
-                onToggleBloom = viewModel::toggleVisualBloom,
-                onToggleLyricGlow = viewModel::toggleVisualLyricGlow,
-                onToggleCinema = viewModel::toggleVisualCinema,
-                onToggleEdge = viewModel::toggleVisualEdge,
-                onToggleCameraGesture = {
-                    if (state.visualFx.cameraGesture) {
-                        viewModel.setCameraGestureEnabled(false)
-                    } else {
-                        requestCameraForGesture()
-                    }
-                },
-                onIntensity = viewModel::setVisualIntensity,
-                onReset = viewModel::resetVisualFx,
-                modifier = Modifier
-                    .align(Alignment.BottomCenter)
-                    .navigationBarsPadding()
-                    .padding(14.dp)
-                    .fillMaxWidth()
-                    .heightIn(min = 320.dp, max = screenH * 0.72f),
-            )
-        }
-        // Gesture HUD — shown when camera hand control is on (portrait stage).
-        if (state.visualFx.cameraGesture && state.page == AppPage.HOME) {
-            Surface(
-                modifier = Modifier
-                    .align(Alignment.TopCenter)
-                    .statusBarsPadding()
-                    .padding(top = 72.dp, start = 28.dp, end = 28.dp),
-                shape = RoundedCornerShape(16.dp),
-                color = Color(0xCC0A0E14),
-            ) {
-                Column(Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
-                    Text(
-                        "摄像头手势",
-                        color = AccentCyan,
-                        fontWeight = FontWeight.Bold,
-                        style = MaterialTheme.typography.labelMedium,
-                    )
-                    Text(
-                        state.handGesture.label.ifBlank { "将手移入镜头" },
-                        color = Color.White.copy(alpha = 0.88f),
-                        style = MaterialTheme.typography.bodySmall,
-                    )
-                    Text(
-                        "手掌推开 · 握拳收束 · 捏合旋转",
-                        color = Color.White.copy(alpha = 0.45f),
-                        style = MaterialTheme.typography.labelSmall,
-                    )
-                }
-            }
         }
         state.statusMessage?.let { msg ->
             Surface(
@@ -685,442 +495,266 @@ private fun SubPageTopBar(
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun TopPanel(
-    state: MineradioUiState,
-    showSearch: Boolean,
-    onQueryChange: (String) -> Unit,
-    onSearch: () -> Unit,
-    onLogin: () -> Unit,
-    onLibrary: () -> Unit,
-    onAi: () -> Unit,
-    onDiscover: () -> Unit,
-    onToggleImmersive: () -> Unit,
-    onVisual: () -> Unit,
-    onSettings: () -> Unit,
-    modifier: Modifier = Modifier,
-) {
-    Surface(
-        modifier = modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(8.dp),
-        // Main stage: lighter chrome so the enlarged cover particle field reads first.
-        color = if (showSearch) Color(0xA6080A0D) else Color(0x66080A0D),
-        tonalElevation = 0.dp,
+private fun coverRequest(url: String?, side: Dp): ImageRequest {
+    val context = LocalContext.current
+    val pixels = with(LocalDensity.current) { side.roundToPx().coerceAtLeast(1) }
+    return remember(context, url, pixels) {
+        ImageRequest.Builder(context)
+            .data(normalizeImageUrl(url).ifBlank { null })
+            .size(pixels)
+            .precision(Precision.EXACT)
+            .build()
+    }
+}
+
+@Composable
+private fun ListeningHome(state: MineradioUiState, viewModel: MineradioViewModel) {
+    Column(
+        Modifier.fillMaxSize().background(Color(0xFF090D12))
+            .statusBarsPadding().navigationBarsPadding().padding(horizontal = 20.dp),
     ) {
-        Column(
-            Modifier.padding(horizontal = 10.dp, vertical = if (showSearch) 10.dp else 4.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp),
+        Row(
+            Modifier.fillMaxWidth().padding(vertical = 8.dp),
+            horizontalArrangement = Arrangement.End,
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.End,
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                // Always-visible entry back to discover (works while a track is playing).
-                TextButton(onClick = onDiscover) {
-                    Icon(
-                        if (state.discoverOpen && state.results.isEmpty() && !state.libraryOpen && !state.searching) {
-                            Icons.Rounded.Home
-                        } else {
-                            Icons.Rounded.Explore
-                        },
-                        contentDescription = "发现页",
-                        tint = AccentCyan,
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("发现", color = AccentCyan)
-                }
-                Spacer(Modifier.weight(1f))
-                IconButton(onClick = onVisual) {
-                    Icon(
-                        imageVector = Icons.Rounded.Palette,
-                        contentDescription = "视觉控制台",
-                        tint = if (state.visualConsoleOpen) AccentCyan else Color.White.copy(alpha = 0.85f),
-                    )
-                }
-                IconButton(onClick = onSettings) {
-                    Icon(
-                        imageVector = Icons.Rounded.Settings,
-                        contentDescription = "设置与账号",
-                        tint = Color.White.copy(alpha = 0.85f),
-                    )
-                }
-                IconButton(onClick = onToggleImmersive) {
-                    Icon(
-                        imageVector = if (state.immersiveMode) {
-                            Icons.Rounded.FullscreenExit
-                        } else {
-                            Icons.Rounded.Fullscreen
-                        },
-                        contentDescription = if (state.immersiveMode) "退出沉浸" else "沉浸模式",
-                        tint = if (state.immersiveMode) AccentCyan else Color.White.copy(alpha = 0.85f),
-                    )
-                }
-                // Compact AI entry always available; large promo card is hidden while playing.
-                TextButton(onClick = onAi) {
-                    Icon(
-                        Icons.Rounded.AutoAwesome,
-                        contentDescription = null,
-                        tint = Color(0xFFFFF0B8),
-                        modifier = Modifier.size(18.dp),
-                    )
-                    Spacer(Modifier.width(4.dp))
-                    Text("AI")
-                }
-                // Hide login CTA once the session is active — only show when not logged in.
-                if (!state.loginStatus.loggedIn) {
-                    Button(
-                        onClick = onLogin,
-                        shape = RoundedCornerShape(8.dp),
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 8.dp),
+            TextButton(onClick = viewModel::openLoginPage) {
+                Icon(Icons.Rounded.AccountCircle, null, Modifier.size(21.dp))
+                Spacer(Modifier.width(6.dp))
+                Text(if (state.loginStatus.loggedIn) "账号" else "登录")
+            }
+            IconButton(onClick = viewModel::openSettingsPage) {
+                Icon(Icons.Rounded.Settings, "设置", tint = Color.White)
+            }
+        }
+        LazyColumn(
+            modifier = Modifier.fillMaxWidth().weight(1f),
+            contentPadding = PaddingValues(vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
+        ) {
+            item {
+                Text(
+                    "Jesen'MUSIC", color = Color.White, fontWeight = FontWeight.Bold,
+                    style = MaterialTheme.typography.headlineLarge,
+                    modifier = Modifier.padding(bottom = 10.dp),
+                )
+            }
+            item { RadioCards(state, viewModel) }
+            item {
+                Surface(
+                    color = AccentCyan,
+                    shape = RoundedCornerShape(20.dp),
+                    modifier = Modifier.fillMaxWidth().clip(RoundedCornerShape(20.dp))
+                        .clickable(onClick = viewModel::openDiscover),
+                ) {
+                    Row(
+                        Modifier.padding(vertical = 18.dp),
+                        horizontalArrangement = Arrangement.Center,
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("登录")
+                        Icon(Icons.Rounded.Explore, null, tint = Color.Black)
+                        Spacer(Modifier.width(10.dp))
+                        Text("发现音乐", color = Color.Black, fontWeight = FontWeight.Bold)
                     }
                 }
-                TextButton(onClick = onLibrary, enabled = state.loginStatus.loggedIn) {
-                    Text("歌单")
-                }
             }
-            if (showSearch) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
+        }
+    }
+}
+
+@Composable
+private fun RadioCards(state: MineradioUiState, viewModel: MineradioViewModel) {
+    val busy = state.homeDiscover.fmLoading || state.weatherRadio.loading
+    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        RadioCard(
+            Icons.Rounded.Radio, Color(0xFF9CFFDF), "私人电台",
+            when {
+                state.homeDiscover.fmLoading -> "选曲中…"
+                !state.accountChecked -> "验证账号中…"
+                state.loginStatus.loggedIn -> "为你选曲"
+                else -> "登录后收听"
+            },
+            Modifier.weight(1f), !busy && state.accountChecked, viewModel::playPrivateRadio,
+        )
+        RadioCard(
+            Icons.Rounded.Cloud, Color(0xFFADC9FF), "天气电台",
+            when {
+                state.weatherRadio.loading -> "选曲中…"
+                state.weatherRadio.loaded -> state.weatherRadio.weather.moodTitle
+                else -> "听此刻的天气"
+            },
+            Modifier.weight(1f), !busy, viewModel::playWeatherRadio,
+        )
+    }
+}
+
+@Composable
+private fun RadioCard(
+    icon: ImageVector, tint: Color, title: String, caption: String,
+    modifier: Modifier, enabled: Boolean, onClick: () -> Unit,
+) {
+    Column(
+        modifier.clip(RoundedCornerShape(22.dp)).background(tint.copy(alpha = 0.10f))
+            .clickable(enabled = enabled, onClick = onClick).padding(horizontal = 16.dp, vertical = 20.dp),
+    ) {
+        Icon(icon, null, Modifier.size(32.dp), tint = tint)
+        Spacer(Modifier.height(24.dp))
+        Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+        Spacer(Modifier.height(4.dp))
+        Text(caption, color = tint, style = MaterialTheme.typography.bodySmall)
+    }
+}
+
+@Composable
+private fun StageToolbar(state: MineradioUiState, viewModel: MineradioViewModel) {
+    Row(
+        Modifier.statusBarsPadding().fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        TextButton(onClick = viewModel::openDiscover) {
+            Icon(Icons.Rounded.Explore, null, tint = AccentCyan)
+            Spacer(Modifier.width(6.dp))
+            Text("发现", color = Color.White)
+        }
+        Spacer(Modifier.weight(1f))
+        IconButton(onClick = viewModel::toggleImmersiveMode) {
+            Icon(
+                if (state.immersiveMode) Icons.Rounded.FullscreenExit else Icons.Rounded.Fullscreen,
+                if (state.immersiveMode) "退出沉浸" else "沉浸模式", tint = Color.White,
+            )
+        }
+        IconButton(onClick = viewModel::openSettingsPage) {
+            Icon(Icons.Rounded.Settings, "设置", tint = Color.White)
+        }
+    }
+}
+
+@Composable
+private fun DiscoverPage(state: MineradioUiState, viewModel: MineradioViewModel) {
+    val focus = LocalFocusManager.current
+    val search = {
+        focus.clearFocus(force = true)
+        viewModel.search()
+    }
+    val panel = Modifier.fillMaxSize().statusBarsPadding().navigationBarsPadding().padding(12.dp)
+    when {
+        state.libraryOpen -> PlaylistPanel(
+            state = state, onOpen = viewModel::openPlaylist, onBack = viewModel::closeLibrary, modifier = panel,
+        )
+        state.searching || state.results.isNotEmpty() -> SearchResults(
+            state = state,
+            onPlay = { viewModel.play(it, state.results) },
+            onPlayAll = viewModel::playAllResults,
+            onShufflePlay = viewModel::shufflePlayResults,
+            onPlayNext = viewModel::queuePlayNext,
+            onAppend = viewModel::queueAppend,
+            onCollect = viewModel::openCollect,
+            onLike = viewModel::toggleLike,
+            onDetail = viewModel::openTrackDetail,
+            onBack = viewModel::clearHomeOverlays,
+            modifier = panel,
+        )
+        else -> SubPageScaffold(
+            title = "发现音乐",
+            subtitle = "",
+            onBack = viewModel::closeDiscover,
+            actions = {
+                IconButton(onClick = viewModel::openLoginPage) {
+                    Icon(Icons.Rounded.AccountCircle, "网易云账号", tint = Color.White)
+                }
+            },
+        ) {
+            val home = state.homeDiscover
+            LazyColumn(
+                modifier = Modifier.fillMaxSize().navigationBarsPadding().imePadding(),
+                contentPadding = PaddingValues(horizontal = 18.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+                item {
                     OutlinedTextField(
                         value = state.query,
-                        onValueChange = onQueryChange,
-                        modifier = Modifier.weight(1f),
+                        onValueChange = viewModel::setQuery,
+                        modifier = Modifier.fillMaxWidth(),
                         singleLine = true,
+                        shape = RoundedCornerShape(18.dp),
+                        placeholder = { Text("搜索歌曲或歌手") },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                        keyboardActions = KeyboardActions(onSearch = { onSearch() }),
-                        leadingIcon = { Icon(Icons.Rounded.Search, contentDescription = null) },
-                        placeholder = {
-                            Text("搜索网易云歌曲", color = Color.White.copy(alpha = 0.42f))
+                        keyboardActions = KeyboardActions(onSearch = { search() }),
+                        trailingIcon = {
+                            IconButton(onClick = search) { Icon(Icons.Rounded.Search, "搜索") }
                         },
                     )
-                    Button(onClick = onSearch, shape = RoundedCornerShape(8.dp)) {
-                        if (state.searching) {
-                            CircularProgressIndicator(Modifier.size(18.dp), strokeWidth = 2.dp)
-                        } else {
-                            Text("搜索")
-                        }
-                    }
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun HomeDiscoverSection(
-    state: MineradioUiState,
-    onAi: () -> Unit,
-    onDailyPlay: () -> Unit,
-    onDailyList: () -> Unit,
-    onPrivateRadio: () -> Unit,
-    onWeatherRadio: () -> Unit,
-    onRefreshDiscover: () -> Unit,
-    onRefreshWeather: () -> Unit,
-    onOpenPlaylist: (Playlist) -> Unit,
-    onPlayRecent: (ListenRecord) -> Unit,
-    onDismissGuide: () -> Unit,
-    onClose: (() -> Unit)? = null,
-    modifier: Modifier = Modifier,
-) {
-    val weather = state.weatherRadio.weather
-    val weatherSub = buildString {
-        if (weather.locationName.isNotBlank()) append(weather.locationName)
-        weather.temperature?.let {
-            if (isNotEmpty()) append(" · ")
-            append("${it.toInt()}°")
-        }
-        if (weather.label.isNotBlank()) {
-            if (isNotEmpty()) append(" · ")
-            append(weather.label)
-        }
-        if (isEmpty()) append(weather.moodTagline.ifBlank { "根据天气挑几首合适的歌" })
-    }
-    val dailyCover = state.homeDiscover.dailySongs.firstOrNull()?.cover.orEmpty()
-    val privateCover = state.homeDiscover.privateFmSongs.firstOrNull()?.cover
-        ?: state.homeDiscover.dailySongs.getOrNull(1)?.cover
-        ?: dailyCover
-    val weatherCover = state.weatherRadio.songs.firstOrNull()?.cover.orEmpty()
-    val dailySub = when {
-        !state.loginStatus.loggedIn -> "登录后同步你的今日歌曲"
-        state.homeDiscover.loading -> "正在同步今日推荐…"
-        state.homeDiscover.dailySongs.isNotEmpty() -> {
-            val first = state.homeDiscover.dailySongs.first()
-            "${first.name} · ${state.homeDiscover.dailySongs.size} 首"
-        }
-        else -> "点击播放今日队列"
-    }
-    val privateSub = when {
-        !state.loginStatus.loggedIn -> "登录后从推荐里开播"
-        state.homeDiscover.privateFmSongs.isNotEmpty() -> "私人 FM · ${state.homeDiscover.privateFmSongs.size} 首"
-        state.homeDiscover.dailySongs.isNotEmpty() -> "用今日推荐继续听"
-        else -> "从你的推荐和歌单里开播"
-    }
-
-    Column(
-        modifier = modifier.verticalScroll(rememberScrollState()),
-        verticalArrangement = Arrangement.spacedBy(10.dp),
-    ) {
-        if (onClose != null || state.currentSong != null) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xC51B2024),
-            ) {
-                Row(
-                    Modifier.padding(start = 14.dp, end = 4.dp, top = 8.dp, bottom = 8.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("发现页", color = Color.White, fontWeight = FontWeight.Bold)
-                        Text(
-                            if (state.currentSong != null) {
-                                "后台播放中 · 点右上角收起可看歌词舞台"
-                            } else {
-                                "选一张卡片开播"
+                state.error?.let { message -> item { Text(message, color = Color(0xFFFFA3AD)) } }
+                item {
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceEvenly) {
+                        DiscoverLink(
+                            Icons.Rounded.Today,
+                            when {
+                                home.dailyLoading -> "同步中…"
+                                state.loginStatus.loggedIn && !home.dailyLoaded -> "重试每日推荐"
+                                else -> "每日推荐"
                             },
-                            color = Color.White.copy(alpha = 0.55f),
-                            style = MaterialTheme.typography.labelMedium,
+                            viewModel::openDailyAsList,
                         )
+                        DiscoverLink(Icons.AutoMirrored.Rounded.PlaylistPlay, "我的歌单", viewModel::loadPlaylists)
+                        DiscoverLink(Icons.Rounded.AutoAwesome, "AI 推荐", viewModel::openAiPage)
                     }
-                    if (onClose != null) {
-                        TextButton(onClick = onClose) {
-                            Text("收起", color = AccentCyan)
+                }
+                if (state.currentSong != null) item { RadioCards(state, viewModel) }
+                item { SectionTitle(Icons.AutoMirrored.Rounded.QueueMusic, "推荐歌单") }
+                when {
+                    !state.accountChecked || home.playlistsLoading -> item { LinearProgressIndicator(Modifier.fillMaxWidth()) }
+                    !state.loginStatus.loggedIn -> item {
+                        TextButton(onClick = viewModel::openLoginPage) { Text("登录网易云查看推荐歌单") }
+                    }
+                    !home.playlistsLoaded -> item {
+                        TextButton(onClick = viewModel::retryDiscovery) { Text("重新加载推荐歌单") }
+                    }
+                    home.recommendPlaylists.isEmpty() -> item { Text("暂无推荐歌单", color = Color.Gray) }
+                    else -> item {
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                            items(home.recommendPlaylists, key = { it.id }) { playlist ->
+                                Column(Modifier.width(112.dp).clickable { viewModel.openPlaylist(playlist) }) {
+                                    AsyncImage(
+                                        model = coverRequest(playlist.cover, 112.dp),
+                                        contentDescription = null,
+                                        modifier = Modifier.size(112.dp).clip(RoundedCornerShape(14.dp)),
+                                        contentScale = ContentScale.Crop,
+                                    )
+                                    Spacer(Modifier.height(8.dp))
+                                    Text(
+                                        playlist.name, color = Color.White, maxLines = 2,
+                                        overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall,
+                                    )
+                                }
+                            }
                         }
                     }
                 }
-            }
-        }
-
-        if (state.homeGuideVisible) {
-            Surface(
-                shape = RoundedCornerShape(12.dp),
-                color = Color(0xC51B2024),
-            ) {
-                Row(
-                    Modifier.padding(start = 14.dp, end = 4.dp, top = 10.dp, bottom = 10.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    Column(Modifier.weight(1f)) {
-                        Text("使用提示", color = Color(0xFFFFF0B8), fontWeight = FontWeight.Bold)
-                        Text(
-                            "每日推荐与私人电台需登录；天气电台无需登录。播放后点左上角「发现」可随时回来。",
-                            color = Color.White.copy(alpha = 0.58f),
-                            style = MaterialTheme.typography.labelMedium,
-                        )
-                    }
-                    IconButton(onClick = onDismissGuide) {
-                        Icon(Icons.Rounded.Close, contentDescription = "关闭提示", tint = Color.White.copy(alpha = 0.7f))
-                    }
-                }
-            }
-        }
-
-        AiRecommendationCard(onClick = onAi)
-
-        Row(horizontalArrangement = Arrangement.spacedBy(8.dp), modifier = Modifier.fillMaxWidth()) {
-            DiscoverActionCard(
-                title = "每日推荐",
-                subtitle = dailySub,
-                cover = dailyCover,
-                icon = Icons.Rounded.Today,
-                accent = Color(0xFFFFF0B8),
-                onClick = onDailyPlay,
-                onLongClick = onDailyList,
-                loading = state.homeDiscover.loading,
-                modifier = Modifier.weight(1f),
-            )
-            DiscoverActionCard(
-                title = "私人电台",
-                subtitle = privateSub,
-                cover = privateCover,
-                icon = Icons.Rounded.Radio,
-                accent = Color(0xFF9CFFDF),
-                onClick = onPrivateRadio,
-                loading = state.homeDiscover.loading,
-                modifier = Modifier.weight(1f),
-            )
-        }
-
-        DiscoverActionCard(
-            title = weather.moodTitle.ifBlank { "天气电台" },
-            subtitle = weatherSub,
-            cover = weatherCover,
-            icon = Icons.Rounded.Cloud,
-            accent = Color(0xFF7FD8FF),
-            onClick = onWeatherRadio,
-            loading = state.weatherRadio.loading,
-            modifier = Modifier.fillMaxWidth(),
-        )
-
-        if (state.loginStatus.loggedIn) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Text("发现", color = Color.White.copy(alpha = 0.72f), fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
-                TextButton(onClick = onRefreshDiscover) {
-                    Text(if (state.homeDiscover.loading) "同步中" else "刷新", color = AccentCyan)
-                }
-            }
-            state.homeDiscover.error?.let {
-                Text(it, color = Color(0xFFFFA3AD), style = MaterialTheme.typography.labelMedium)
-            }
-        } else {
-            Text(
-                "登录后可同步每日推荐、私人电台与推荐歌单",
-                color = Color.White.copy(alpha = 0.48f),
-                style = MaterialTheme.typography.labelMedium,
-            )
-        }
-
-        if (state.homeDiscover.recommendPlaylists.isNotEmpty()) {
-            Text("推荐歌单", color = Color.White, fontWeight = FontWeight.Bold)
-            Row(
-                modifier = Modifier.horizontalScroll(rememberScrollState()),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-            ) {
-                state.homeDiscover.recommendPlaylists.forEach { playlist ->
-                    Surface(
-                        modifier = Modifier
-                            .width(112.dp)
-                            .clickable { onOpenPlaylist(playlist) },
-                        shape = RoundedCornerShape(12.dp),
-                        color = Color(0xB01B2024),
+                item { SectionTitle(Icons.Rounded.History, "最近播放") }
+                if (state.recentPlays.isEmpty()) item { Text("暂无播放记录", color = Color.Gray) }
+                items(state.recentPlays, key = { it.provider + ":" + it.id }) { record ->
+                    Row(
+                        Modifier.fillMaxWidth().clickable { viewModel.playRecent(record) }.padding(vertical = 4.dp),
+                        verticalAlignment = Alignment.CenterVertically,
                     ) {
-                        Column(Modifier.padding(8.dp)) {
-                            AsyncImage(
-                                model = playlist.cover,
-                                contentDescription = null,
-                                modifier = Modifier
-                                    .fillMaxWidth()
-                                    .height(96.dp)
-                                    .clip(RoundedCornerShape(8.dp)),
-                                contentScale = ContentScale.Crop,
-                            )
-                            Spacer(Modifier.height(6.dp))
+                        AsyncImage(
+                            model = coverRequest(record.cover, 46.dp),
+                            contentDescription = null,
+                            modifier = Modifier.size(46.dp).clip(RoundedCornerShape(10.dp)),
+                            contentScale = ContentScale.Crop,
+                        )
+                        Column(Modifier.weight(1f).padding(horizontal = 12.dp)) {
+                            Text(record.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis)
                             Text(
-                                playlist.name,
-                                color = Color.White,
-                                maxLines = 2,
-                                overflow = TextOverflow.Ellipsis,
-                                style = MaterialTheme.typography.labelMedium,
+                                record.artist, color = Color.LightGray, maxLines = 1,
+                                style = MaterialTheme.typography.bodySmall, overflow = TextOverflow.Ellipsis,
                             )
                         }
+                        Icon(Icons.Rounded.PlayArrow, "播放", tint = AccentCyan)
                     }
-                }
-            }
-        }
-
-        if (state.recentPlays.isNotEmpty()) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-                Icon(Icons.Rounded.History, contentDescription = null, tint = Color.White.copy(alpha = 0.7f), modifier = Modifier.size(18.dp))
-                Spacer(Modifier.width(6.dp))
-                Text("最近播放", color = Color.White, fontWeight = FontWeight.Bold)
-            }
-            state.recentPlays.take(8).forEach { record ->
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .clip(RoundedCornerShape(10.dp))
-                        .clickable { onPlayRecent(record) }
-                        .padding(vertical = 6.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                ) {
-                    AsyncImage(
-                        model = record.cover,
-                        contentDescription = null,
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(8.dp)),
-                        contentScale = ContentScale.Crop,
-                    )
-                    Spacer(Modifier.width(10.dp))
-                    Column(Modifier.weight(1f)) {
-                        Text(record.name, color = Color.White, maxLines = 1, overflow = TextOverflow.Ellipsis, fontWeight = FontWeight.SemiBold)
-                        Text(record.artist, color = Color.White.copy(alpha = 0.52f), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                    }
-                    Icon(Icons.Rounded.PlayArrow, contentDescription = "播放", tint = Color(0xFF9CFFDF))
-                }
-            }
-        }
-
-        if (state.weatherRadio.error != null && state.weatherRadio.songs.isEmpty()) {
-            TextButton(onClick = onRefreshWeather) {
-                Text("重试天气电台", color = AccentCyan)
-            }
-        }
-    }
-}
-
-@OptIn(ExperimentalFoundationApi::class)
-@Composable
-private fun DiscoverActionCard(
-    title: String,
-    subtitle: String,
-    cover: String,
-    icon: ImageVector,
-    accent: Color,
-    onClick: () -> Unit,
-    modifier: Modifier = Modifier,
-    onLongClick: (() -> Unit)? = null,
-    loading: Boolean = false,
-) {
-    Surface(
-        modifier = modifier
-            .height(112.dp)
-            .combinedClickable(
-                onClick = onClick,
-                onLongClick = onLongClick,
-            ),
-        shape = RoundedCornerShape(14.dp),
-        color = Color(0xC51B2024),
-    ) {
-        Box(Modifier.fillMaxSize()) {
-            if (cover.isNotBlank()) {
-                AsyncImage(
-                    model = cover,
-                    contentDescription = null,
-                    modifier = Modifier
-                        .align(Alignment.CenterEnd)
-                        .size(96.dp)
-                        .padding(end = 4.dp)
-                        .clip(RoundedCornerShape(12.dp)),
-                    contentScale = ContentScale.Crop,
-                    alpha = 0.42f,
-                )
-            }
-            Column(
-                Modifier
-                    .fillMaxSize()
-                    .padding(12.dp),
-                verticalArrangement = Arrangement.SpaceBetween,
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    Icon(icon, contentDescription = null, tint = accent, modifier = Modifier.size(18.dp))
-                    Spacer(Modifier.width(6.dp))
-                    Text(title, color = Color.White, fontWeight = FontWeight.Bold, maxLines = 1)
-                    if (loading) {
-                        Spacer(Modifier.width(8.dp))
-                        CircularProgressIndicator(Modifier.size(14.dp), strokeWidth = 2.dp, color = accent)
-                    }
-                }
-                Text(
-                    subtitle,
-                    color = Color.White.copy(alpha = 0.62f),
-                    style = MaterialTheme.typography.labelMedium,
-                    maxLines = 2,
-                    overflow = TextOverflow.Ellipsis,
-                )
-                if (onLongClick != null) {
-                    Text("长按查看列表", color = accent.copy(alpha = 0.75f), style = MaterialTheme.typography.labelSmall)
                 }
             }
         }
@@ -1128,21 +762,23 @@ private fun DiscoverActionCard(
 }
 
 @Composable
-private fun AiRecommendationCard(onClick: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(
-        modifier = modifier.fillMaxWidth().clickable(onClick = onClick),
-        shape = RoundedCornerShape(12.dp),
-        color = Color(0xC51B2024),
+private fun DiscoverLink(icon: ImageVector, label: String, action: () -> Unit) {
+    Column(
+        Modifier.clip(RoundedCornerShape(14.dp)).clickable(onClick = action).padding(10.dp),
+        horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        Row(Modifier.padding(horizontal = 16.dp, vertical = 13.dp), verticalAlignment = Alignment.CenterVertically) {
-            Icon(Icons.Rounded.AutoAwesome, contentDescription = null, tint = Color(0xFFFFF0B8), modifier = Modifier.size(30.dp))
-            Spacer(Modifier.width(12.dp))
-            Column(Modifier.weight(1f)) {
-                Text("DeepSeek 推荐", color = Color.White, fontWeight = FontWeight.Bold)
-                Text("读取红心歌单，生成你的私人新歌", color = Color.White.copy(alpha = 0.58f), style = MaterialTheme.typography.labelMedium)
-            }
-            Text("进入", color = Color(0xFF9CFFDF), style = MaterialTheme.typography.labelMedium)
-        }
+        Icon(icon, null, tint = AccentCyan)
+        Spacer(Modifier.height(6.dp))
+        Text(label, color = Color.White, style = MaterialTheme.typography.labelMedium)
+    }
+}
+
+@Composable
+private fun SectionTitle(icon: ImageVector, title: String) {
+    Row(Modifier.padding(top = 10.dp), verticalAlignment = Alignment.CenterVertically) {
+        Icon(icon, null, Modifier.size(20.dp), tint = AccentCyan)
+        Spacer(Modifier.width(8.dp))
+        Text(title, color = Color.White, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -1191,7 +827,7 @@ private fun SearchResults(
         else -> ""
     }
     Surface(
-        modifier = modifier.height(320.dp),
+        modifier = modifier,
         shape = RoundedCornerShape(8.dp),
         color = Color(0xB006080C),
     ) {
@@ -1261,7 +897,7 @@ private fun SearchResults(
                     Column(horizontalAlignment = Alignment.CenterHorizontally) {
                         CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp, color = AccentCyan)
                         Spacer(Modifier.height(10.dp))
-                        Text("正在加载歌单…", color = Color.White.copy(alpha = 0.6f))
+                        Text("正在加载曲目…", color = Color.White.copy(alpha = 0.6f))
                     }
                 }
             } else {
@@ -1305,7 +941,7 @@ private fun SongActionRow(
         verticalAlignment = Alignment.CenterVertically,
     ) {
         AsyncImage(
-            model = song.cover,
+            model = coverRequest(song.cover, 46.dp),
             contentDescription = null,
             modifier = Modifier
                 .size(46.dp)
@@ -1344,7 +980,7 @@ private fun PlaylistPanel(
     modifier: Modifier = Modifier,
 ) {
     Surface(
-        modifier = modifier.height(280.dp),
+        modifier = modifier,
         shape = RoundedCornerShape(8.dp),
         color = Color(0xB006080C),
     ) {
@@ -1355,7 +991,7 @@ private fun PlaylistPanel(
                     .padding(start = 2.dp, end = 6.dp, top = 4.dp, bottom = 4.dp),
                 verticalAlignment = Alignment.CenterVertically,
             ) {
-                OverlayBackButton(onBack = onBack, contentDescription = "返回主页")
+                OverlayBackButton(onBack = onBack, contentDescription = "返回发现")
                 Column(Modifier.weight(1f)) {
                     Text("我的歌单", color = Color.White, fontWeight = FontWeight.Bold)
                     Text(
@@ -1374,6 +1010,7 @@ private fun PlaylistPanel(
                     )
                 }
             }
+            state.error?.let { Text(it, color = Color(0xFFFFA3AD)) }
             LazyColumn(Modifier.padding(vertical = 2.dp)) {
                 items(state.playlists, key = { it.id }) { playlist ->
                     Row(
@@ -1384,7 +1021,7 @@ private fun PlaylistPanel(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AsyncImage(
-                            model = playlist.cover,
+                            model = coverRequest(playlist.cover, 46.dp),
                             contentDescription = null,
                             modifier = Modifier
                                 .size(46.dp)
@@ -1424,7 +1061,6 @@ private fun PlayerDock(
     onCollectSong: (Song) -> Unit,
     onQuality: (String) -> Unit,
     onToggleImmersive: () -> Unit,
-    onVisual: () -> Unit,
     onCloseQueue: () -> Unit,
     compact: Boolean = false,
     modifier: Modifier = Modifier,
@@ -1492,7 +1128,7 @@ private fun PlayerDock(
                 if (!compact || state.queueOpen) {
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         AsyncImage(
-                            model = song?.cover,
+                            model = coverRequest(song?.cover, 54.dp),
                             contentDescription = "打开播放队列",
                             modifier = Modifier
                                 .size(54.dp)
@@ -1615,7 +1251,7 @@ private fun PlayerDock(
                     IconButton(onClick = onPrevious, enabled = song != null) {
                         Icon(Icons.Rounded.SkipPrevious, contentDescription = "上一首", tint = Color.White)
                     }
-                    IconButton(onClick = onPlayPause, enabled = song != null) {
+                    IconButton(onClick = onPlayPause, enabled = song != null && !state.resolvingSong) {
                         Icon(
                             imageVector = if (state.playback.playing) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
                             contentDescription = "播放",
@@ -1629,7 +1265,7 @@ private fun PlayerDock(
                     if (!compact || state.queueOpen) {
                         Box {
                             IconButton(onClick = { volumeOpen = !volumeOpen }) {
-                                Icon(Icons.Rounded.VolumeUp, contentDescription = "音量", tint = Color.White.copy(alpha = 0.9f))
+                                Icon(Icons.AutoMirrored.Rounded.VolumeUp, contentDescription = "音量", tint = Color.White.copy(alpha = 0.9f))
                             }
                             DropdownMenu(
                                 expanded = volumeOpen,
@@ -1659,13 +1295,6 @@ private fun PlayerDock(
                                 }
                             }
                         }
-                        IconButton(onClick = onVisual) {
-                            Icon(
-                                imageVector = Icons.Rounded.Palette,
-                                contentDescription = "视觉控制台",
-                                tint = if (state.visualConsoleOpen) AccentCyan else Color.White,
-                            )
-                        }
                         IconButton(onClick = onToggleImmersive) {
                             Icon(
                                 imageVector = if (state.immersiveMode) {
@@ -1675,14 +1304,6 @@ private fun PlayerDock(
                                 },
                                 contentDescription = if (state.immersiveMode) "退出沉浸" else "沉浸模式",
                                 tint = if (state.immersiveMode) AccentCyan else Color.White,
-                            )
-                        }
-                    } else {
-                        IconButton(onClick = onVisual) {
-                            Icon(
-                                Icons.Rounded.Palette,
-                                contentDescription = "视觉控制台",
-                                tint = if (state.visualConsoleOpen) AccentCyan else Color.White.copy(alpha = 0.9f),
                             )
                         }
                     }
@@ -1846,7 +1467,7 @@ private fun QueueDrawerContent(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AsyncImage(
-                            model = song.cover,
+                            model = coverRequest(song.cover, 40.dp),
                             contentDescription = null,
                             modifier = Modifier
                                 .size(40.dp)
@@ -1941,7 +1562,7 @@ private fun CollectSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AsyncImage(
-                            model = playlist.cover,
+                            model = coverRequest(playlist.cover, 42.dp),
                             contentDescription = null,
                             modifier = Modifier.size(42.dp).clip(RoundedCornerShape(8.dp)),
                             contentScale = ContentScale.Crop,
@@ -1983,7 +1604,7 @@ private fun TrackDetailSheet(
             }
             Row(verticalAlignment = Alignment.Top) {
                 AsyncImage(
-                    model = song.cover,
+                    model = coverRequest(song.cover, 88.dp),
                     contentDescription = null,
                     modifier = Modifier.size(88.dp).clip(RoundedCornerShape(10.dp)),
                     contentScale = ContentScale.Crop,
@@ -2032,7 +1653,7 @@ private fun TrackDetailSheet(
                         verticalAlignment = Alignment.CenterVertically,
                     ) {
                         AsyncImage(
-                            model = track.cover,
+                            model = coverRequest(track.cover, 40.dp),
                             contentDescription = null,
                             modifier = Modifier.size(40.dp).clip(RoundedCornerShape(6.dp)),
                             contentScale = ContentScale.Crop,
@@ -2060,8 +1681,7 @@ private fun SettingsPage(
     onQuality: (String) -> Unit,
     onSleepTimer: (Int) -> Unit,
     onCancelSleepTimer: () -> Unit,
-    onVisualPreset: (VisualPreset) -> Unit,
-    onVisualQuality: (VisualQuality) -> Unit,
+    onRhythmMode: (RhythmMode) -> Unit,
     onAiKeyChange: (String) -> Unit,
     onAiModelChange: (String) -> Unit,
     onSaveAi: () -> Unit,
@@ -2094,7 +1714,7 @@ private fun SettingsPage(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         if (state.loginStatus.avatar.isNotBlank()) {
                             AsyncImage(
-                                model = state.loginStatus.avatar,
+                                model = coverRequest(state.loginStatus.avatar, 54.dp),
                                 contentDescription = null,
                                 modifier = Modifier.size(54.dp).clip(RoundedCornerShape(27.dp)),
                                 contentScale = ContentScale.Crop,
@@ -2116,7 +1736,7 @@ private fun SettingsPage(
                                 fontWeight = FontWeight.Bold,
                             )
                             Text(
-                                if (state.loginStatus.loggedIn) "歌单、红心与每日推荐已同步" else "登录后同步网易云音乐资料",
+                                if (state.loginStatus.loggedIn) "可同步歌单、红心与每日推荐" else "登录后同步网易云音乐资料",
                                 color = Color.White.copy(alpha = 0.5f),
                                 style = MaterialTheme.typography.labelMedium,
                             )
@@ -2169,23 +1789,11 @@ private fun SettingsPage(
             }
 
             item {
-                SettingsSection(Icons.Rounded.Palette, "视觉舞台") {
-                    Text("视觉预设", color = Color.White.copy(alpha = 0.72f), fontWeight = FontWeight.SemiBold)
+                SettingsSection(Icons.Rounded.GraphicEq, "节拍律动") {
                     ChoiceStrip(
-                        options = VisualPreset.entries.map { it.id to it.displayName },
-                        selected = state.visualFx.preset.id,
-                        onSelect = { id -> VisualPreset.fromId(id).let(onVisualPreset) },
-                    )
-                    Text("性能档位", color = Color.White.copy(alpha = 0.72f), fontWeight = FontWeight.SemiBold)
-                    ChoiceStrip(
-                        options = VisualQuality.entries.map { it.id to it.displayName },
-                        selected = state.visualFx.quality.id,
-                        onSelect = { id -> VisualQuality.fromId(id).let(onVisualQuality) },
-                    )
-                    Text(
-                        "摄像头手势及更细的颜色、强度开关仍保留在首页视觉控制台。",
-                        color = Color.White.copy(alpha = 0.45f),
-                        style = MaterialTheme.typography.labelMedium,
+                        options = RhythmMode.entries.map { it.id to it.label },
+                        selected = state.rhythmMode.id,
+                        onSelect = { onRhythmMode(RhythmMode.fromId(it)) },
                     )
                 }
             }
@@ -2329,7 +1937,7 @@ private fun LoginPage(
             Spacer(Modifier.height(12.dp))
             if (state.loginStatus.loggedIn) {
                 AsyncImage(
-                    model = state.loginStatus.avatar,
+                    model = coverRequest(state.loginStatus.avatar, 92.dp),
                     contentDescription = null,
                     modifier = Modifier.size(92.dp).clip(RoundedCornerShape(46.dp)),
                     contentScale = ContentScale.Crop,
@@ -2350,13 +1958,15 @@ private fun LoginPage(
                     Spacer(Modifier.width(6.dp))
                     Text("退出登录")
                 }
+            } else if (!state.accountChecked) {
+                CircularProgressIndicator(color = AccentCyan)
+                Text("正在验证网易云账号…", color = Color.LightGray)
             } else {
                 DataUriImage(state.loginQr?.imageDataUri.orEmpty(), Modifier.size(230.dp))
                 Text("使用网易云音乐扫码并确认", color = Color.White.copy(alpha = 0.72f))
                 TextButton(onClick = onRefreshQr) { Text("刷新二维码") }
             }
             state.error?.let { Text(it, color = Color(0xFFFFA3AD)) }
-            state.statusMessage?.let { Text(it, color = AccentCyan) }
         }
     }
 }

@@ -1,56 +1,49 @@
 package com.mineradio.android.data
 
+import org.json.JSONArray
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
-import org.json.JSONArray
 
-/**
- * Pure JSON round-trip rules for recent-play ordering (same structure as [ListenHistoryStore]).
- * Avoids needing an Android Context in JVM unit tests.
- */
 class ListenHistoryStoreTest {
+    private fun track(id: String) = Song(id, "歌$id", "歌手", "http://p2.music.126.net/$id.jpg")
+
     @Test
     fun newestRecordMovesToFrontAndDedupes() {
-        val first = songJson("1", "晴天", "周杰伦")
-        val second = songJson("2", "稻香", "周杰伦")
-        val replay = songJson("1", "晴天", "周杰伦")
-        val array = JSONArray().put(first).put(second)
-        val merged = prependDedup(array, replay)
-        assertEquals(2, merged.length())
-        assertEquals("1", merged.getJSONObject(0).getString("id"))
-        assertEquals("2", merged.getJSONObject(1).getString("id"))
+        val old = ListenHistoryStore.prepend(emptyList(), track("1"), 1)
+        val next = ListenHistoryStore.prepend(old, track("2"), 2)
+        val merged = ListenHistoryStore.prepend(next, track("1"), 3)
+        assertEquals(listOf("1", "2"), merged.map { it.id })
+        assertEquals(3L, merged.first().playedAt)
+        assertEquals("https://p2.music.126.net/1.jpg", merged.first().cover)
     }
 
     @Test
     fun capsAtMax() {
-        var array = JSONArray()
-        repeat(60) { i ->
-            array = prependDedup(array, songJson(i.toString(), "s$i", "a"))
-        }
-        assertTrue(array.length() <= 48)
-        assertEquals("59", array.getJSONObject(0).getString("id"))
+        var records = emptyList<ListenRecord>()
+        repeat(60) { records = ListenHistoryStore.prepend(records, track(it.toString()), it.toLong()) }
+        assertEquals(48, records.size)
+        assertEquals("59", records.first().id)
     }
 
-    private fun songJson(id: String, name: String, artist: String) =
-        org.json.JSONObject()
-            .put("id", id)
-            .put("name", name)
-            .put("artist", artist)
-            .put("cover", "")
-            .put("provider", "netease")
-            .put("playedAt", System.currentTimeMillis())
-
-    private fun prependDedup(existing: JSONArray, next: org.json.JSONObject, max: Int = 48): JSONArray {
-        val key = next.getString("provider") + ":" + next.getString("id")
-        val out = JSONArray().put(next)
-        for (i in 0 until existing.length()) {
-            val o = existing.getJSONObject(i)
-            val k = o.getString("provider") + ":" + o.getString("id")
-            if (k == key) continue
-            out.put(o)
-            if (out.length() >= max) break
-        }
-        return out
+    @Test
+    fun previousHistoryUpgradesArtworkWithoutChangingIdentityOrderOrTime() {
+        val raw = """[
+            {"id":"1","name":"晴天","artist":"周杰伦","cover":"HTTP://p2.music.126.net/a==/b.jpg","playedAt":123},
+            {"id":"2","name":"Song","cover":"https://images.example.org/c.jpg","provider":"other"},
+            {"id":"3","name":"No cover"},
+            {"id":""}
+        ]"""
+        val records = ListenHistoryStore.decode(raw)
+        assertEquals(listOf("1", "2", "3"), records.map { it.id })
+        assertEquals(123L, records[0].playedAt)
+        assertEquals(Song("1", "晴天", "周杰伦", "https://p2.music.126.net/a==/b.jpg"), records[0].toSong())
+        assertEquals("other", records[1].provider)
+        assertEquals("", records[2].cover)
+        val saved = ListenHistoryStore.encode(records)
+        assertEquals(records, ListenHistoryStore.decode(saved))
+        assertEquals(records.first().cover, JSONArray(saved).getJSONObject(0).getString("cover"))
+        assertEquals(records.take(1), ListenHistoryStore.decode(raw, 1))
+        assertTrue(ListenHistoryStore.decode("not-json").isEmpty())
     }
 }

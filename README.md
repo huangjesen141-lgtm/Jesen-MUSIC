@@ -18,28 +18,27 @@
 
 ## 项目介绍
 
-Jesen'MUSIC 面向「边听边沉浸」的场景：播放时以**歌词舞台**为中心，封面粒子、节拍光效、沉浸模式与系统返回层级都按手机使用习惯打磨。
+Jesen'MUSIC 以歌词舞台为中心。选曲后，封面点阵随节拍变化，歌词按歌曲进度高亮。沉浸模式可收起播放控件。
 
 数据层**直接请求网易云**（EAPI/WEAPI），没有「填后端地址」这一步；DeepSeek API Key 仅在你本机设置里配置，用于基于红心歌单的智能推荐。
 
-更完整的产品说明见：[docs/INTRODUCTION.md](docs/INTRODUCTION.md)  
-摄像头手势说明见：[docs/camera-gesture.md](docs/camera-gesture.md)
+更完整的产品说明见 [docs/INTRODUCTION.md](docs/INTRODUCTION.md)。
 
 ---
 
 ## 功能一览
 
 ### 发现与播放
-- 每日推荐、私人电台、天气电台
-- 推荐歌单 / 我的歌单、搜索、播放队列
+- 无歌时首页提供私人电台、天气电台与「发现音乐」入口，点击电台后才开始选曲。
+- 在「发现音乐」中搜索、查看每日推荐、推荐歌单、我的歌单、最近播放和 AI 推荐。选曲后自动回到歌词舞台。
 - 音质偏好、播放模式（顺序 / 单曲 / 随机）
 - 后台播放、MediaSession、桌面小组件
 
 ### 歌词舞台
 - 优先 `yrc` 逐字歌词，回退 `lrc` 逐句
-- 封面主视觉 + 粒子场 + 节拍/能量驱动光效（解码 PCM，无需麦克风）
-- 视觉预设与 DIY 控制台（粒子、光晕、电影感、边缘等）
-- 可选前置摄像头手势联动点阵（需授权）
+- OpenGL ES 2.0 在 384×384 的方形表面上绘制 72×72 封面点阵，使用 128×128 封面纹理和随曲配色。
+- 单路实时 PCM16 分析沿用播放器的解码数据，按播放时钟同步，无需麦克风或二次解码。
+- 在「设置 → 节拍律动」选择关闭、柔和或清晰，默认清晰。关闭后显示静态点阵，歌词仍跟随播放。
 
 ### 账号与个性化
 - 网易云**扫码登录**（Cookie 本地加密存储）
@@ -98,7 +97,7 @@ adb install -r app/build/outputs/apk/debug/app-debug.apk
 gradle :app:testDebugUnitTest
 ```
 
-覆盖歌词解析、队列、音质、加密表单、天气情绪、手势数学等。
+测试覆盖歌词解析、队列清空、音质、加密表单、按需加载、天气情绪、实时 PCM 分析、舞台调度和旧设置兼容。
 
 ---
 
@@ -128,8 +127,10 @@ gradle :app:testDebugUnitTest
 |------|--------|--------|
 | DeepSeek API Key | 无硬编码 | Keystore 加密 |
 | 网易云 Cookie | 无硬编码 | Keystore 加密 |
-| 明文 HTTP | 已禁止 | 仅 HTTPS 出站 |
+| 明文 HTTP | 默认禁止 | 仅 `music.126.net` 及其子域允许明文，用于兼容网易云返回的 HTTP 音源 |
 | 应用备份 | `allowBackup=false` | 敏感 SharedPreferences 排除备份 |
+
+网易云登录及 EAPI / WEAPI、DeepSeek、Open-Meteo 和远程图片使用 HTTPS。网络安全例外按域名生效，无法按文件类型区分。使用 HTTP 音源时，网络中的第三方可能看到或篡改音频和请求地址。播放器不会为这些请求添加登录 Cookie 或 AI 密钥。
 
 仓库已忽略：
 
@@ -160,16 +161,13 @@ android-native/
 │   │   │   ├── MainActivity.kt          # UI / 导航 / 系统返回
 │   │   │   ├── data/                    # 网易云 API、登录、AI、天气
 │   │   │   ├── player/                  # ExoPlayer、队列、节拍
-│   │   │   ├── ui/                      # 歌词舞台、视觉控制台
-│   │   │   ├── gesture/                 # 摄像头手势
+│   │   │   ├── ui/                      # GPU 点阵、歌词排版与高亮
 │   │   │   ├── lyrics/                  # YRC / LRC 解析
 │   │   │   └── system/                  # 桌面小组件
-│   │   ├── res/                         # 图标、字符串、备份与网络安全配置
-│   │   └── assets/hand_landmarker.task  # MediaPipe 手势模型
+│   │   └── res/                         # 图标、字符串、备份与网络安全配置
 │   └── src/test/                        # JVM 单元测试
 ├── docs/
-│   ├── INTRODUCTION.md                  # 项目介绍（完整版）
-│   └── camera-gesture.md                # 手势功能说明
+│   └── INTRODUCTION.md                  # 项目介绍（完整版）
 ├── build.gradle.kts
 ├── settings.gradle.kts
 └── README.md
@@ -183,7 +181,7 @@ android-native/
 - **播放**：Media3 ExoPlayer · MediaSession 前台服务  
 - **网络**：OkHttp · 网易云 EAPI/WEAPI  
 - **AI**：DeepSeek Chat Completions（可选）  
-- **视觉**：自定义 `StageRenderView` 粒子舞台 · CameraX + MediaPipe Hands  
+- **视觉**使用 `GpuStageView` 按需绘制，最高 30 fps。暂停、后台、队列遮挡或关闭律动时停止连续绘制和节拍分析。
 - **存储**：Encrypted session（Keystore）· SharedPreferences 偏好
 
 ---
@@ -195,7 +193,6 @@ android-native/
 | `INTERNET` | 搜索、播放、登录、AI、天气 |
 | `FOREGROUND_SERVICE` / `MEDIA_PLAYBACK` | 后台播放 |
 | `POST_NOTIFICATIONS` | 媒体通知（Android 13+） |
-| `CAMERA` | 仅在开启「摄像头手势」时申请 |
 | `WAKE_LOCK` | 播放保活 |
 
 ---
@@ -219,4 +216,4 @@ android-native/
 
 - 网易云音乐 Web / 移动端协议生态中的公开研究与开源实现  
 - [DeepSeek](https://www.deepseek.com/)  
-- [MediaPipe](https://ai.google.dev/edge/mediapipe) · AndroidX Media3 · Coil · OkHttp
+- AndroidX Media3 · Coil · OkHttp

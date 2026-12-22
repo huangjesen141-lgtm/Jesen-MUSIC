@@ -6,6 +6,9 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.Player
 import androidx.media3.common.util.UnstableApi
+import androidx.media3.datasource.DataSourceBitmapLoader
+import androidx.media3.datasource.DefaultDataSource
+import androidx.media3.session.CacheBitmapLoader
 import androidx.media3.session.MediaSession
 import androidx.media3.session.MediaSessionService
 import com.mineradio.android.MainActivity
@@ -39,7 +42,15 @@ class MineradioPlaybackService : MediaSessionService() {
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
         )
+        // Subsample during decode, before MediaSession retains the notification artwork.
+        val artworkLoader = DataSourceBitmapLoader(
+            DataSourceBitmapLoader.DEFAULT_EXECUTOR_SERVICE.get(),
+            DefaultDataSource.Factory(this),
+            null,
+            SESSION_ART_SIDE,
+        )
         mediaSession = MediaSession.Builder(this, player)
+            .setBitmapLoader(CacheBitmapLoader(artworkLoader))
             .setSessionActivity(sessionActivity)
             .build()
     }

@@ -15,6 +15,7 @@ import java.util.concurrent.TimeUnit
 class DeepSeekClient(context: Context) {
     private val configStore = SecureAiConfigStore(context)
     private val client = OkHttpClient.Builder()
+        .followSslRedirects(false)
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(90, TimeUnit.SECONDS)
         .writeTimeout(30, TimeUnit.SECONDS)

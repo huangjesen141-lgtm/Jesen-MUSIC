@@ -79,6 +79,7 @@ data class LoginStatus(
     val message: String = "",
     /** NetEase QR poll code 800 — key expired; stop polling and ask user to refresh. */
     val qrExpired: Boolean = false,
+    val uid: Long = 0L,
 )
 
 data class VisualPalette(

@@ -8,7 +8,8 @@
 - [x] 无网易云 `MUSIC_U` / 会话 Cookie 硬编码
 - [x] DeepSeek Key：Android Keystore AES-GCM（`SecureAiConfigStore`）
 - [x] 登录 Cookie：Android Keystore AES-GCM（`NeteaseSession`）
-- [x] 明文 HTTP 关闭（`network_security_config`）
+- [x] `network_security_config` 默认禁止明文 HTTP，仅对 `music.126.net` 及其子域放行，以兼容网易云 HTTP 音源。该例外按域名生效。
+- [x] 网易云登录及 EAPI / WEAPI、DeepSeek、Open-Meteo 与远程图片使用 HTTPS，禁止跨协议重定向。
 - [x] `allowBackup=false` + 备份排除规则
 - [x] `.gitignore` 排除 `local.properties`、APK、dump、密钥库
 

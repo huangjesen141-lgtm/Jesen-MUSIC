@@ -2,7 +2,6 @@ package com.mineradio.android.player
 
 import android.app.Application
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.lifecycle.AndroidViewModel
@@ -26,17 +25,12 @@ import com.mineradio.android.data.SongMatch
 import com.mineradio.android.data.SongUrlInfo
 import com.mineradio.android.data.SecureAiConfigStore
 import com.mineradio.android.data.DEFAULT_DEEPSEEK_MODEL
-import com.mineradio.android.data.VisualColorMode
-import com.mineradio.android.data.VisualFxSettings
+import com.mineradio.android.data.RhythmMode
 import com.mineradio.android.data.VisualFxStore
 import com.mineradio.android.data.VisualPalette
-import com.mineradio.android.data.VisualPreset
-import com.mineradio.android.data.VisualQuality
 import com.mineradio.android.data.WeatherRadio
 import com.mineradio.android.data.WeatherRadioClient
-import com.mineradio.android.data.fixedPalette
-import com.mineradio.android.gesture.HandGestureEngine
-import com.mineradio.android.gesture.HandGestureSnapshot
+import coil.imageLoader
 import com.mineradio.android.lyrics.LyricParser
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
@@ -46,7 +40,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 import kotlin.math.abs
-import kotlin.math.max
 
 enum class AppPage { HOME, LOGIN, AI_RECOMMENDATIONS, SETTINGS }
 
@@ -79,13 +72,11 @@ data class MineradioUiState(
     val lyricProgress: Float = 0f,
     val playback: PlaybackSnapshot = PlaybackSnapshot(),
     val palette: VisualPalette = VisualPalette(),
-    /** Mobile visual DIY (Win fx-panel subset). */
-    val visualFx: VisualFxSettings = VisualFxSettings.DEFAULT,
-    /** Visual console bottom panel. */
-    val visualConsoleOpen: Boolean = false,
-    val beatPulse: Float = 0f,
-    val audioEnergy: Float = 0f,
-    val audioBass: Float = 0f,
+    val rhythmMode: RhythmMode = RhythmMode.VIVID,
+    val positionUs: Long = 0L,
+    val positionAnchorNs: Long = 0L,
+    val playbackSpeed: Float = 1f,
+    val resolvingSong: Boolean = false,
     /** Feature-level errors (search / login / AI / library). Not overwritten by the player. */
     val error: String? = null,
     /** PlaybackEngine resolve/transport errors; independent of [error]. */
@@ -107,14 +98,9 @@ data class MineradioUiState(
     val homeDiscover: HomeDiscover = HomeDiscover(),
     val weatherRadio: WeatherRadio = WeatherRadio(),
     val recentPlays: List<ListenRecord> = emptyList(),
-    /** One-shot home tip; dismissed for the process session after close. */
-    val homeGuideVisible: Boolean = true,
-    /**
-     * Whether the home discover overlay is visible.
-     * Starts open; hides when a track is selected so the lyric stage is front-and-center,
-     * and can be reopened anytime via [MineradioViewModel.openDiscover] without stopping playback.
-     */
-    val discoverOpen: Boolean = true,
+    val discoverOpen: Boolean = false,
+    val accountChecked: Boolean = false,
+    val likedIdsLoaded: Boolean = false,
     /** Cached NetEase liked ids (string form of song id). */
     val likedSongIds: Set<String> = emptySet(),
     val currentSongLiked: Boolean = false,
@@ -132,8 +118,6 @@ data class MineradioUiState(
     val detailLoading: Boolean = false,
     /** Short action feedback (like / collect / queue / logout). */
     val statusMessage: String? = null,
-    /** Portrait camera hand-gesture HUD (when cameraGesture enabled). */
-    val handGesture: HandGestureSnapshot = HandGestureSnapshot.OFF,
     /** Settings-only draft. Blank means keep the already encrypted key. */
     val aiApiKeyDraft: String = "",
     val aiModel: String = DEFAULT_DEEPSEEK_MODEL,
@@ -141,6 +125,47 @@ data class MineradioUiState(
     val cacheBytes: Long = 0L,
     val sleepTimerEndEpochMs: Long = 0L,
 )
+
+internal enum class HomeLoad { ACCOUNT, DAILY, PLAYLISTS, LIKES, PRIVATE_FM, WEATHER }
+
+/** Radios require a user action even when their cards are visible. */
+internal fun MineradioUiState.pendingLoads(radio: HomeLoad? = null): Set<HomeLoad> = buildSet {
+    if (!accountChecked) add(HomeLoad.ACCOUNT)
+    if (radio == HomeLoad.WEATHER && !weatherRadio.loading && !weatherRadio.loaded) add(HomeLoad.WEATHER)
+    if (!loginStatus.loggedIn) return@buildSet
+    if (radio == HomeLoad.PRIVATE_FM && !homeDiscover.fmLoading && !homeDiscover.fmLoaded) add(HomeLoad.PRIVATE_FM)
+    if (discoverOpen && page == AppPage.HOME) {
+        if (!homeDiscover.dailyLoaded && !homeDiscover.dailyLoading) add(HomeLoad.DAILY)
+        if (!homeDiscover.playlistsLoaded && !homeDiscover.playlistsLoading) add(HomeLoad.PLAYLISTS)
+    }
+    if ((discoverOpen || currentSong != null || page == AppPage.AI_RECOMMENDATIONS) && !likedIdsLoaded && !likeBusy) {
+        add(HomeLoad.LIKES)
+    }
+}
+
+internal val MineradioUiState.showStage: Boolean
+    get() = currentSong != null && page == AppPage.HOME && !discoverOpen
+
+internal fun MineradioUiState.stageVisible(resumed: Boolean): Boolean =
+    showStage && resumed && !queueOpen && collectSong == null && trackDetailSong == null
+
+internal fun MineradioUiState.shouldAnimateStage(resumed: Boolean): Boolean =
+    stageVisible(resumed) && playback.playing && !resolvingSong
+
+internal fun MineradioUiState.withQueue(snapshot: PlaybackEngine.Snapshot): MineradioUiState {
+    val song = snapshot.pendingSong ?: snapshot.currentSong
+    return copy(
+        queue = snapshot.queue,
+        queueIndex = snapshot.queueIndex,
+        queueOpen = queueOpen && snapshot.queue.isNotEmpty(),
+        controlsVisible = controlsVisible || song == null,
+        resolvingSong = snapshot.pendingSong != null,
+        currentSong = song,
+        songUrlInfo = snapshot.songUrlInfo.takeIf { song != null },
+        currentSongLiked = song?.id in likedSongIds,
+        lyrics = if (song == null || song != snapshot.currentSong) emptyList() else snapshot.lyrics,
+    )
+}
 
 @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
 class MineradioViewModel(application: Application) : AndroidViewModel(application) {
@@ -156,8 +181,9 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         private set
 
     private var loginPollJob: Job? = null
-    private var beatBurst by mutableFloatStateOf(0f)
-    private var lastLyricIndex = -99
+    private var accountJob: Job? = null
+    private var listJob: Job? = null
+    private var radioJob: Job? = null
     private var lastRecordedPlayKey: String? = null
 
     private fun api(): MineradioApi = MineradioApi(getApplication())
@@ -175,46 +201,16 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     init {
         PlaybackEngine.ensureInitialized(application)
         PlaybackEngine.addListener(engineListener)
-        applyEngineSnapshot(PlaybackEngine.snapshot())
-        // Restore last successful AI list so reopening the page never auto-regenerates.
-        aiCache.load()?.let { cached ->
-            uiState = uiState.copy(
-                aiRecommendations = cached.songs,
-                aiStage = cached.stage,
-                aiProgress = 1f,
-                aiLoading = false,
-            )
-        }
-        val restoredFx = visualFxStore.load()
-        uiState = uiState.copy(
-            recentPlays = listenHistory.load(),
-            visualFx = restoredFx,
-            palette = resolvePalette(uiState.currentSong, restoredFx),
-        )
+        uiState = uiState.copy(rhythmMode = visualFxStore.load())
         viewModelScope.launch {
             while (isActive) {
-                syncPlaybackState()
+                if (uiState.currentSong != null) syncPlaybackState()
                 // The UI interpolates these 100 ms position samples on the render clock. Keeping
                 // player polling off the frame loop avoids copying the full screen state at 60 Hz.
                 delay(100)
             }
         }
-        // Light HUD poll for camera-gesture status text (lattice itself samples every frame).
-        viewModelScope.launch {
-            while (isActive) {
-                if (uiState.visualFx.cameraGesture) {
-                    val g = HandGestureEngine.snapshot()
-                    if (g != uiState.handGesture) {
-                        uiState = uiState.copy(handGesture = g)
-                    }
-                } else if (uiState.handGesture.active || uiState.handGesture.label != HandGestureSnapshot.OFF.label) {
-                    uiState = uiState.copy(handGesture = HandGestureSnapshot.OFF)
-                }
-                delay(120)
-            }
-        }
-        refreshLoginStatus()
-        loadWeatherRadio()
+        loadVisibleContent()
     }
 
     fun setQuery(value: String) {
@@ -222,16 +218,27 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     fun openLoginPage() {
-        uiState = uiState.copy(page = AppPage.LOGIN, error = null)
-        if (!uiState.loginStatus.loggedIn && uiState.loginQr == null) createLoginQr()
+        cancelRadio()
+        uiState = uiState.copy(
+            page = AppPage.LOGIN, error = null, trackDetailSong = null, collectSong = null, queueOpen = false,
+        )
+        if (uiState.accountChecked && !uiState.loginStatus.loggedIn && uiState.loginQr == null) createLoginQr()
     }
 
     /** Opens the AI page only. Generation runs exclusively via [generateAiRecommendations]. */
     fun openAiPage() {
+        cancelRadio()
+        if (uiState.aiRecommendations.isEmpty() && !uiState.aiLoading) {
+            aiCache.load()?.let { cached ->
+                uiState = uiState.copy(aiRecommendations = cached.songs, aiStage = cached.stage, aiProgress = 1f)
+            }
+        }
         uiState = uiState.copy(page = AppPage.AI_RECOMMENDATIONS, error = null)
+        loadVisibleContent()
     }
 
     fun openSettingsPage() {
+        cancelRadio()
         val config = aiConfigStore.load()
         uiState = uiState.copy(
             page = AppPage.SETTINGS,
@@ -249,149 +256,56 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         uiState = uiState.copy(
             page = AppPage.HOME,
             error = null,
-            // Returning from login/AI should land on discover, not a blank stage.
-            discoverOpen = true,
-            libraryOpen = false,
-            results = emptyList(),
-            resultsFromLibrary = false,
-            searching = false,
             queueOpen = false,
-            visualConsoleOpen = false,
             collectSong = null,
             trackDetailSong = null,
             artistTracks = emptyList(),
         )
-        // Re-check session after leaving login so the home CTA reflects the latest cookie state.
-        if (leavingLogin) refreshLoginStatus()
+        loadVisibleContent()
     }
 
-    fun openVisualConsole() {
-        uiState = uiState.copy(
-            visualConsoleOpen = true,
-            queueOpen = false,
-            collectSong = null,
-            trackDetailSong = null,
-            controlsVisible = true,
-        )
+    fun setRhythmMode(mode: RhythmMode) {
+        if (mode == uiState.rhythmMode) return
+        visualFxStore.save(mode)
+        uiState = uiState.copy(rhythmMode = mode)
     }
 
-    fun closeVisualConsole() {
-        if (uiState.visualConsoleOpen) {
-            uiState = uiState.copy(visualConsoleOpen = false)
-        }
-    }
-
-    fun setVisualPreset(preset: VisualPreset) {
-        commitVisualFx(uiState.visualFx.withPresetDefaults(preset), toast = "视觉预设：${preset.displayName}")
-    }
-
-    fun setVisualQuality(quality: VisualQuality) {
-        commitVisualFx(uiState.visualFx.copy(quality = quality), toast = "性能：${quality.displayName}")
-    }
-
-    fun setVisualColorMode(mode: VisualColorMode) {
-        commitVisualFx(uiState.visualFx.copy(colorMode = mode), toast = "主题色：${mode.displayName}")
-    }
-
-    fun toggleVisualParticles() {
-        val next = !uiState.visualFx.particlesEnabled
-        commitVisualFx(uiState.visualFx.copy(particlesEnabled = next), toast = if (next) "氛围粒子 · 开" else "氛围粒子 · 关")
-    }
-
-    fun toggleVisualBloom() {
-        val next = !uiState.visualFx.bloomEnabled
-        commitVisualFx(uiState.visualFx.copy(bloomEnabled = next), toast = if (next) "Bloom · 开" else "Bloom · 关")
-    }
-
-    fun toggleVisualLyricGlow() {
-        val next = !uiState.visualFx.lyricGlowEnabled
-        commitVisualFx(uiState.visualFx.copy(lyricGlowEnabled = next), toast = if (next) "歌词溢光 · 开" else "歌词溢光 · 关")
-    }
-
-    fun toggleVisualCinema() {
-        val next = !uiState.visualFx.cinemaShake
-        commitVisualFx(uiState.visualFx.copy(cinemaShake = next), toast = if (next) "电影镜头 · 开" else "电影镜头 · 关")
-    }
-
-    fun toggleVisualEdge() {
-        val next = !uiState.visualFx.edgeHighlight
-        commitVisualFx(uiState.visualFx.copy(edgeHighlight = next), toast = if (next) "边缘高光 · 开" else "边缘高光 · 关")
-    }
-
-    /**
-     * Enable/disable portrait front-camera hand gestures for the cover lattice.
-     * Caller must ensure CAMERA permission before turning on.
-     */
-    fun setCameraGestureEnabled(enabled: Boolean, lifecycleOwner: androidx.lifecycle.LifecycleOwner? = null) {
-        val was = uiState.visualFx.cameraGesture
-        val next = uiState.visualFx.copy(cameraGesture = enabled)
-        // Avoid toast spam when LaunchedEffect re-binds the same state.
-        val toast = when {
-            enabled && !was -> "摄像头手势 · 开 · 竖屏伸手进镜头"
-            !enabled && was -> "摄像头手势 · 关"
-            else -> null
-        }
-        commitVisualFx(next, toast = toast)
-        if (enabled) {
-            val owner = lifecycleOwner ?: return
-            HandGestureEngine.start(getApplication(), owner)
-        } else {
-            HandGestureEngine.stop()
-            uiState = uiState.copy(handGesture = HandGestureSnapshot.OFF)
-        }
-    }
-
-    fun toggleCameraGesture(lifecycleOwner: androidx.lifecycle.LifecycleOwner) {
-        setCameraGestureEnabled(!uiState.visualFx.cameraGesture, lifecycleOwner)
-    }
-
-    fun setVisualIntensity(value: Float) {
-        commitVisualFx(uiState.visualFx.copy(intensity = value.coerceIn(0.3f, 1.2f)), toast = null)
-    }
-
-    fun resetVisualFx() {
-        HandGestureEngine.stop()
-        commitVisualFx(VisualFxSettings.DEFAULT, toast = "视觉已重置")
-    }
-
-    private fun commitVisualFx(next: VisualFxSettings, toast: String?) {
-        visualFxStore.save(next)
-        val song = uiState.currentSong
-        uiState = uiState.copy(
-            visualFx = next,
-            palette = resolvePalette(song, next),
-            statusMessage = toast ?: uiState.statusMessage,
-        )
-    }
-
-    /** Show the discover overlay again while music may keep playing underneath. */
     fun openDiscover() {
+        cancelRadio()
         uiState = uiState.copy(
             page = AppPage.HOME,
             discoverOpen = true,
+            recentPlays = listenHistory.load(),
+            controlsVisible = true,
             libraryOpen = false,
             results = emptyList(),
             error = null,
         )
-        if (uiState.loginStatus.loggedIn) loadHomeDiscover(force = false)
+        loadVisibleContent()
     }
 
-    /** Hide discover so the lyric stage is fully visible (playback continues). */
     fun closeDiscover() {
-        uiState = uiState.copy(discoverOpen = false, libraryOpen = false, results = emptyList())
+        cancelRadio()
+        listJob?.cancel()
+        uiState = uiState.copy(
+            discoverOpen = false, libraryOpen = false, results = emptyList(),
+            resultsFromLibrary = false, searching = false, query = "", error = null, controlsVisible = true,
+        )
     }
 
     /**
      * Clear search/playlist track list. If the list was opened from the library panel,
-     * reopen library so system/UI back feels hierarchical (歌单曲目 → 我的歌单 → 主页).
+     * reopen library so system/UI back feels hierarchical (歌单曲目 → 我的歌单 → 发现).
      */
     fun clearHomeOverlays() {
+        listJob?.cancel()
         val reopenLibrary = uiState.resultsFromLibrary && uiState.playlists.isNotEmpty()
         uiState = uiState.copy(
             libraryOpen = reopenLibrary,
             results = emptyList(),
             query = "",
             resultsFromLibrary = false,
+            error = null,
             searching = false,
         )
     }
@@ -399,17 +313,10 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     /**
      * Unified Android system / gesture back stack.
      * Returns true when the event was consumed (UI should not finish the Activity).
-     *
-     * Order (deepest first): sub-pages → sheets → visual console → queue →
-     * library → track list → cancel in-flight search → discover (while playing).
      */
     fun handleBackPress(): Boolean {
         val state = uiState
         when {
-            state.page != AppPage.HOME -> {
-                goHome()
-                return true
-            }
             state.trackDetailSong != null -> {
                 closeTrackDetail()
                 return true
@@ -418,12 +325,12 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
                 closeCollect()
                 return true
             }
-            state.visualConsoleOpen -> {
-                closeVisualConsole()
-                return true
-            }
             state.queueOpen -> {
                 closeQueuePanel()
+                return true
+            }
+            state.page != AppPage.HOME -> {
+                goHome()
                 return true
             }
             state.libraryOpen -> {
@@ -434,7 +341,7 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
                 clearHomeOverlays()
                 return true
             }
-            state.discoverOpen && state.currentSong != null -> {
+            state.discoverOpen -> {
                 closeDiscover()
                 return true
             }
@@ -442,32 +349,41 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
-    fun refreshLoginStatus() {
-        viewModelScope.launch {
-            runCatching { api().loginStatus() }
-                .onSuccess { status ->
-                    if (status.loggedIn) {
-                        uiState = uiState.copy(loginStatus = status)
-                        loadHomeDiscover(force = false)
-                        refreshLikedIds()
-                    } else {
-                        uiState = uiState.copy(
-                            loginStatus = status,
-                            likedSongIds = emptySet(),
-                            currentSongLiked = false,
-                            homeDiscover = HomeDiscover(loggedIn = false, loaded = true),
-                        )
-                    }
-                }
-                .onFailure { uiState = uiState.copy(error = it.message ?: "登录状态获取失败") }
+    private fun loadVisibleContent() {
+        for (section in uiState.pendingLoads()) {
+            when (section) {
+                HomeLoad.ACCOUNT -> refreshLoginStatus()
+                HomeLoad.DAILY -> loadDaily()
+                HomeLoad.PLAYLISTS -> loadRecommendedPlaylists()
+                HomeLoad.LIKES -> refreshLikedIds()
+                HomeLoad.WEATHER, HomeLoad.PRIVATE_FM -> Unit
+            }
+        }
+    }
+
+    private fun refreshLoginStatus() {
+        if (accountJob?.isActive == true) return
+        accountJob = viewModelScope.launch {
+            val result = runCatching { api().loginStatus() }
+            if (!isActive) return@launch
+            uiState = uiState.copy(
+                accountChecked = true,
+                loginStatus = result.getOrDefault(LoginStatus(loggedIn = false)),
+                statusMessage = if (result.isFailure) "暂时无法验证登录状态" else uiState.statusMessage,
+            )
+            if (uiState.page == AppPage.LOGIN && !uiState.loginStatus.loggedIn) createLoginQr()
+            loadVisibleContent()
         }
     }
 
     fun logout() {
+        accountJob?.cancel()
+        listJob?.cancel()
         viewModelScope.launch {
             runCatching { api().logout() }
             loginPollJob?.cancel()
             uiState = uiState.copy(
+                accountChecked = true,
                 loginStatus = LoginStatus(loggedIn = false, message = "已退出登录"),
                 loginQr = null,
                 likedSongIds = emptySet(),
@@ -475,7 +391,11 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
                 playlists = emptyList(),
                 libraryOpen = false,
                 collectSong = null,
-                homeDiscover = HomeDiscover(loggedIn = false, loaded = true),
+                likeBusy = false,
+                likedIdsLoaded = false,
+                results = emptyList(),
+                searching = false,
+                homeDiscover = HomeDiscover(),
                 statusMessage = "已退出网易云账号",
                 page = AppPage.HOME,
             )
@@ -489,7 +409,6 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     fun openQueuePanel() {
         uiState = uiState.copy(
             queueOpen = true,
-            visualConsoleOpen = false,
             libraryOpen = false,
             // Detail sheet used to sit on top of the dock and hide the queue list.
             trackDetailSong = null,
@@ -509,7 +428,7 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
 
     fun playQueueIndex(index: Int) {
         PlaybackEngine.playQueueIndex(index)
-        uiState = uiState.copy(discoverOpen = false, results = emptyList())
+        showPlayer()
     }
 
     fun removeFromQueue(index: Int) {
@@ -544,6 +463,11 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             return
         }
         if (uiState.likeBusy) return
+        if (!uiState.likedIdsLoaded) {
+            refreshLikedIds()
+            uiState = uiState.copy(statusMessage = "正在同步红心，请稍后重试")
+            return
+        }
         val next = !uiState.likedSongIds.contains(song.id)
         viewModelScope.launch {
             uiState = uiState.copy(likeBusy = true, statusMessage = null)
@@ -589,7 +513,7 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
                 collectNewName = "",
                 statusMessage = null,
             )
-            runCatching { api().userPlaylists(80) }
+            runCatching { api().userPlaylists(uiState.loginStatus.uid, 80) }
                 .onSuccess { list ->
                     // Owned playlists only (not subscribed); keep “我喜欢” out of collect list
                     // since red-heart is the dedicated like path.
@@ -675,7 +599,6 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
                 artistTracks = emptyList(),
                 detailLoading = true,
                 queueOpen = false,
-                visualConsoleOpen = false,
             )
             val detailed = runCatching { api().songDetail(target.id) }.getOrNull() ?: target
             val artistQuery = detailed.artist.substringBefore('/').trim().ifBlank { detailed.artist }
@@ -696,185 +619,125 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun refreshLikedIds() {
+        val uid = uiState.loginStatus.uid
+        uiState = uiState.copy(likeBusy = true)
         viewModelScope.launch {
-            runCatching { api().likedSongIds() }
-                .onSuccess { ids ->
-                    uiState = uiState.copy(
-                        likedSongIds = ids,
-                        currentSongLiked = uiState.currentSong?.id?.let { ids.contains(it) } == true,
-                    )
-                }
-        }
-    }
-
-    fun dismissHomeGuide() {
-        uiState = uiState.copy(homeGuideVisible = false)
-    }
-
-    /** Loads daily recommend + private FM + recommend playlists (login required for content). */
-    fun loadHomeDiscover(force: Boolean = false) {
-        if (uiState.homeDiscover.loading) return
-        if (uiState.homeDiscover.loaded && !force) return
-        viewModelScope.launch {
+            val ids = runCatching { api().likedSongIds(uid) }.getOrNull()
+            if (uiState.loginStatus.uid != uid) return@launch
             uiState = uiState.copy(
-                homeDiscover = uiState.homeDiscover.copy(loading = true, error = null),
+                likeBusy = false,
+                likedIdsLoaded = ids != null,
+                likedSongIds = ids.orEmpty(),
+                currentSongLiked = uiState.currentSong?.id in ids.orEmpty(),
+                statusMessage = if (ids == null) "红心同步失败" else uiState.statusMessage,
             )
-            runCatching { api().loadHomeDiscover() }
-                .onSuccess { discover ->
-                    uiState = uiState.copy(
-                        homeDiscover = discover.copy(loading = false, loaded = true, error = null),
-                    )
-                }
-                .onFailure { err ->
-                    uiState = uiState.copy(
-                        homeDiscover = uiState.homeDiscover.copy(
-                            loading = false,
-                            loaded = true,
-                            error = err.message ?: "发现页加载失败",
-                        ),
-                    )
-                }
         }
     }
 
-    fun loadWeatherRadio(force: Boolean = false) {
-        if (uiState.weatherRadio.loading) return
-        if (uiState.weatherRadio.loaded && !force) return
+    private fun loadDaily() {
+        val uid = uiState.loginStatus.uid
+        uiState = uiState.copy(homeDiscover = uiState.homeDiscover.copy(dailyLoading = true))
         viewModelScope.launch {
+            val songs = runCatching { api().dailyRecommendSongs(20) }.getOrNull()
+            if (uiState.loginStatus.uid != uid) return@launch
             uiState = uiState.copy(
-                weatherRadio = uiState.weatherRadio.copy(loading = true, error = null),
+                homeDiscover = uiState.homeDiscover.copy(
+                    dailySongs = songs.orEmpty(), dailyLoaded = songs != null, dailyLoading = false,
+                ),
             )
-            runCatching {
-                weatherClient.buildRadio(
-                    search = { q, limit -> api().search(q, limit) },
-                )
-            }.onSuccess { (weather, songs) ->
-                uiState = uiState.copy(
-                    weatherRadio = WeatherRadio(
-                        weather = weather,
-                        songs = songs,
-                        loading = false,
-                        loaded = true,
-                        error = if (songs.isEmpty()) "天气电台暂时没有可用歌曲" else null,
-                    ),
-                )
-            }.onFailure { err ->
-                uiState = uiState.copy(
-                    weatherRadio = uiState.weatherRadio.copy(
-                        loading = false,
-                        loaded = true,
-                        error = err.message ?: "天气电台加载失败",
-                    ),
-                )
-            }
         }
     }
 
-    /** Play NetEase daily recommendations (今日歌曲). Requires login. */
-    fun playDailyRecommend() {
+    private fun loadRecommendedPlaylists() {
+        val uid = uiState.loginStatus.uid
+        uiState = uiState.copy(homeDiscover = uiState.homeDiscover.copy(playlistsLoading = true))
         viewModelScope.launch {
-            if (!uiState.loginStatus.loggedIn) {
-                openLoginPage()
-                return@launch
-            }
-            uiState = uiState.copy(error = null, searching = true, libraryOpen = false)
-            val songs = uiState.homeDiscover.dailySongs.ifEmpty {
-                runCatching { api().dailyRecommendSongs(12) }.getOrElse { err ->
-                    uiState = uiState.copy(searching = false, error = err.message ?: "每日推荐获取失败")
-                    return@launch
-                }
-            }
-            if (songs.isEmpty()) {
-                uiState = uiState.copy(searching = false, error = "今日还没有每日推荐，稍后再试")
-                return@launch
-            }
+            val lists = runCatching { api().discoverPlaylists() }.getOrNull()
+            if (uiState.loginStatus.uid != uid) return@launch
             uiState = uiState.copy(
-                searching = false,
-                homeDiscover = uiState.homeDiscover.copy(dailySongs = songs, loaded = true, loggedIn = true),
-                results = emptyList(),
+                homeDiscover = uiState.homeDiscover.copy(
+                    recommendPlaylists = lists.orEmpty(), playlistsLoaded = lists != null, playlistsLoading = false,
+                ),
             )
-            play(songs.first(), songs)
         }
     }
 
-    /**
-     * Private radio: prefer NetEase 私人FM batch, then daily songs, then first recommend playlist.
-     * Matches Win home private-radio fallbacks with real FM first.
-     */
+    fun retryDiscovery() = loadVisibleContent()
+
+    fun openDailyAsList() {
+        cancelRadio()
+        if (!uiState.loginStatus.loggedIn) return openLoginPage()
+        val daily = uiState.homeDiscover
+        when {
+            daily.dailyLoading -> return
+            !daily.dailyLoaded -> loadDaily()
+            daily.dailySongs.isEmpty() -> uiState = uiState.copy(statusMessage = "暂无每日推荐")
+            else -> uiState = uiState.copy(
+                query = "每日推荐", results = daily.dailySongs, resultsFromLibrary = false, error = null,
+            )
+        }
+    }
+
+    private fun cancelRadio() {
+        if (radioJob?.isActive != true) return
+        radioJob?.cancel()
+        uiState = uiState.copy(
+            weatherRadio = uiState.weatherRadio.copy(loading = false),
+            homeDiscover = uiState.homeDiscover.copy(fmLoading = false),
+        )
+    }
+
     fun playPrivateRadio() {
-        viewModelScope.launch {
-            if (!uiState.loginStatus.loggedIn) {
-                openLoginPage()
-                return@launch
+        if (!uiState.loginStatus.loggedIn) {
+            openLoginPage()
+            uiState = uiState.copy(statusMessage = "登录网易云后即可收听私人电台")
+            return
+        }
+        if (radioJob?.isActive == true) return
+        radioJob = viewModelScope.launch {
+            val home = uiState.homeDiscover
+            var songs = home.privateFmSongs
+            if (HomeLoad.PRIVATE_FM in uiState.pendingLoads(HomeLoad.PRIVATE_FM)) {
+                uiState = uiState.copy(homeDiscover = home.copy(fmLoading = true))
+                songs = runCatching { api().personalFmSongs() }.getOrDefault(emptyList())
+                if (!isActive) return@launch
+                uiState = uiState.copy(homeDiscover = uiState.homeDiscover.copy(
+                    privateFmSongs = songs, fmLoading = false, fmLoaded = songs.isNotEmpty(),
+                ))
             }
-            uiState = uiState.copy(error = null, searching = true, libraryOpen = false)
-            var fm = uiState.homeDiscover.privateFmSongs
-            if (fm.isEmpty()) {
-                fm = runCatching { api().personalFmSongs(12) }.getOrDefault(emptyList())
-            }
-            if (fm.isNotEmpty()) {
-                uiState = uiState.copy(
-                    searching = false,
-                    homeDiscover = uiState.homeDiscover.copy(privateFmSongs = fm, loaded = true, loggedIn = true),
-                    results = emptyList(),
-                )
-                play(fm.first(), fm)
-                return@launch
-            }
-            val daily = uiState.homeDiscover.dailySongs.ifEmpty {
-                runCatching { api().dailyRecommendSongs(12) }.getOrDefault(emptyList())
-            }
-            if (daily.isNotEmpty()) {
-                uiState = uiState.copy(
-                    searching = false,
-                    homeDiscover = uiState.homeDiscover.copy(dailySongs = daily, loaded = true, loggedIn = true),
-                    results = emptyList(),
-                )
-                play(daily.first(), daily)
-                return@launch
-            }
-            val playlist = uiState.homeDiscover.recommendPlaylists.firstOrNull()
-            if (playlist != null) {
-                val tracks = runCatching { api().playlistTracks(playlist.id) }.getOrDefault(emptyList())
-                if (tracks.isNotEmpty()) {
-                    uiState = uiState.copy(searching = false, results = emptyList(), libraryOpen = false)
-                    play(tracks.first(), tracks)
-                    return@launch
+            // Reuse previously fetched discovery content if FM has no playable batch.
+            if (songs.isEmpty()) songs = home.dailySongs
+            if (songs.isEmpty()) {
+                home.recommendPlaylists.firstOrNull()?.let { list ->
+                    songs = runCatching { api().playlistTracks(list.id) }.getOrDefault(emptyList())
                 }
             }
-            uiState = uiState.copy(searching = false, error = "私人电台暂无内容，请稍后再试")
+            if (!isActive) return@launch
+            radioJob = null
+            if (songs.isNotEmpty()) play(songs.first(), songs)
+            else uiState = uiState.copy(statusMessage = "私人电台暂无内容，请稍后再试")
         }
     }
 
     fun playWeatherRadio() {
-        viewModelScope.launch {
-            uiState = uiState.copy(error = null, searching = true, libraryOpen = false)
-            var songs = uiState.weatherRadio.songs
-            if (songs.isEmpty() || !uiState.weatherRadio.loaded) {
-                runCatching {
+        if (radioJob?.isActive == true) return
+        radioJob = viewModelScope.launch {
+            if (HomeLoad.WEATHER in uiState.pendingLoads(HomeLoad.WEATHER)) {
+                uiState = uiState.copy(weatherRadio = WeatherRadio(loading = true))
+                val result = runCatching {
                     weatherClient.buildRadio(search = { q, limit -> api().search(q, limit) })
-                }.onSuccess { (weather, list) ->
-                    songs = list
-                    uiState = uiState.copy(
-                        weatherRadio = WeatherRadio(
-                            weather = weather,
-                            songs = list,
-                            loading = false,
-                            loaded = true,
-                            error = if (list.isEmpty()) "天气电台暂时没有可用歌曲" else null,
-                        ),
-                    )
-                }.onFailure { err ->
-                    uiState = uiState.copy(searching = false, error = err.message ?: "天气电台加载失败")
+                }
+                if (!isActive) return@launch
+                val (weather, songs) = result.getOrElse {
+                    uiState = uiState.copy(weatherRadio = WeatherRadio(), statusMessage = "天气电台加载失败，请重试")
                     return@launch
                 }
+                uiState = uiState.copy(weatherRadio = WeatherRadio(weather, songs, loaded = songs.isNotEmpty()))
             }
-            if (songs.isEmpty()) {
-                uiState = uiState.copy(searching = false, error = "天气电台暂时没有可用歌曲")
-                return@launch
-            }
-            uiState = uiState.copy(searching = false, results = emptyList())
-            play(songs.first(), songs)
+            radioJob = null
+            val songs = uiState.weatherRadio.songs
+            if (songs.isNotEmpty()) play(songs.first(), songs)
+            else uiState = uiState.copy(statusMessage = "天气电台暂时没有可用歌曲")
         }
     }
 
@@ -885,38 +748,12 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         play(start, songs)
     }
 
-    fun openDailyAsList() {
-        viewModelScope.launch {
-            if (!uiState.loginStatus.loggedIn) {
-                openLoginPage()
-                return@launch
-            }
-            uiState = uiState.copy(
-                searching = true,
-                libraryOpen = false,
-                resultsFromLibrary = false,
-                error = null,
-            )
-            val songs = uiState.homeDiscover.dailySongs.ifEmpty {
-                runCatching { api().dailyRecommendSongs(20) }.getOrElse { err ->
-                    uiState = uiState.copy(searching = false, error = err.message ?: "每日推荐获取失败")
-                    return@launch
-                }
-            }
-            uiState = uiState.copy(
-                searching = false,
-                query = "每日推荐",
-                results = songs,
-                resultsFromLibrary = false,
-                homeDiscover = uiState.homeDiscover.copy(dailySongs = songs, loaded = true, loggedIn = true),
-            )
-        }
-    }
-
     fun search() {
         val query = uiState.query.trim()
         if (query.isBlank()) return
-        viewModelScope.launch {
+        cancelRadio()
+        listJob?.cancel()
+        listJob = viewModelScope.launch {
             uiState = uiState.copy(
                 searching = true,
                 libraryOpen = false,
@@ -925,53 +762,68 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             )
             runCatching { api().search(query) }
                 .onSuccess { songs ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(
                         searching = false,
                         results = songs,
                         resultsFromLibrary = false,
-                        error = null,
+                        error = if (songs.isEmpty()) "没有找到匹配的歌曲" else null,
                     )
                 }
                 .onFailure { err ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(searching = false, error = err.message ?: "搜索失败")
                 }
         }
     }
 
     fun loadPlaylists() {
-        viewModelScope.launch {
+        if (!uiState.loginStatus.loggedIn) return openLoginPage()
+        cancelRadio()
+        listJob?.cancel()
+        listJob = viewModelScope.launch {
             uiState = uiState.copy(libraryOpen = true, libraryLoading = true, error = null)
-            runCatching { api().userPlaylists() }
+            runCatching { api().userPlaylists(uiState.loginStatus.uid) }
                 .onSuccess { playlists ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(libraryLoading = false, playlists = playlists, error = null)
                 }
                 .onFailure { err ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(libraryLoading = false, error = err.message ?: "歌单获取失败")
                 }
         }
     }
 
     fun closeLibrary() {
-        uiState = uiState.copy(libraryOpen = false)
+        listJob?.cancel()
+        uiState = uiState.copy(libraryOpen = false, libraryLoading = false, error = null)
     }
 
     fun openPlaylist(playlist: Playlist) {
-        viewModelScope.launch {
+        cancelRadio()
+        listJob?.cancel()
+        listJob = viewModelScope.launch {
             val fromLibrary = uiState.libraryOpen
-            uiState = uiState.copy(searching = true, error = null, resultsFromLibrary = fromLibrary)
+            uiState = uiState.copy(
+                searching = true, libraryOpen = false, libraryLoading = false, error = null, resultsFromLibrary = fromLibrary,
+            )
             runCatching { api().playlistTracks(playlist.id) }
                 .onSuccess { tracks ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(
                         searching = false,
-                        libraryOpen = false,
+                        libraryOpen = tracks.isEmpty() && fromLibrary,
                         query = playlist.name,
                         results = tracks,
                         resultsFromLibrary = fromLibrary,
-                        error = null,
+                        error = if (tracks.isEmpty()) "歌单暂无曲目" else null,
                     )
                 }
                 .onFailure { err ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(
+                        libraryOpen = fromLibrary,
                         searching = false,
                         resultsFromLibrary = false,
                         error = err.message ?: "歌单曲目获取失败",
@@ -991,17 +843,15 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             uiState.queue.isNotEmpty() -> uiState.queue
             else -> listOf(song)
         }
-        // Hide discover/search so the lyric stage is primary; reopen via openDiscover().
-        uiState = uiState.copy(
-            results = emptyList(),
-            libraryOpen = false,
-            resultsFromLibrary = false,
-            searching = false,
-            discoverOpen = false,
-            error = null,
-            controlsVisible = true,
-        )
+        showPlayer()
         PlaybackEngine.play(song, queueSource, quality)
+    }
+
+    private fun showPlayer() {
+        closeDiscover()
+        uiState = uiState.copy(
+            page = AppPage.HOME, queueOpen = false, trackDetailSong = null, artistTracks = emptyList(),
+        )
     }
 
     fun playNext() {
@@ -1086,11 +936,16 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         }
     }
 
+    @OptIn(coil.annotation.ExperimentalCoilApi::class)
     fun clearAppCache() {
         viewModelScope.launch {
             withContext(Dispatchers.IO) {
+                val loader = getApplication<Application>().imageLoader
+                loader.memoryCache?.clear()
+                val diskCache = loader.diskCache
+                diskCache?.clear()
                 cacheRoots().forEach { root ->
-                    root.listFiles()?.forEach(::deleteRecursivelySafe)
+                    root.listFiles()?.filterNot { it == diskCache?.directory?.toFile() }?.forEach(::deleteRecursivelySafe)
                 }
             }
             uiState = uiState.copy(cacheBytes = 0L, statusMessage = "缓存已清理")
@@ -1129,7 +984,6 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         if (uiState.immersiveMode && uiState.controlsVisible &&
             uiState.page == AppPage.HOME &&
             !uiState.queueOpen &&
-            !uiState.visualConsoleOpen &&
             uiState.collectSong == null &&
             uiState.trackDetailSong == null &&
             !uiState.libraryOpen &&
@@ -1157,27 +1011,21 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     fun shufflePlayResults() {
         val songs = uiState.results
         if (songs.isEmpty()) return
-        uiState = uiState.copy(
-            results = emptyList(),
-            libraryOpen = false,
-            resultsFromLibrary = false,
-            searching = false,
-            discoverOpen = false,
-            error = null,
-        )
+        showPlayer()
         PlaybackEngine.playShuffled(songs)
     }
 
     fun createLoginQr() {
         loginPollJob?.cancel()
-        viewModelScope.launch {
+        loginPollJob = viewModelScope.launch {
             uiState = uiState.copy(error = null)
             runCatching { api().createLoginQr() }
                 .onSuccess { qr ->
+                    if (!isActive) return@launch
                     uiState = uiState.copy(loginQr = qr)
                     pollLoginQr(qr.key)
                 }
-                .onFailure { err -> uiState = uiState.copy(error = err.message ?: "二维码创建失败") }
+                .onFailure { err -> if (isActive) uiState = uiState.copy(error = err.message ?: "二维码创建失败") }
         }
     }
 
@@ -1198,7 +1046,7 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             val previousStage = uiState.aiStage
             uiState = uiState.copy(aiLoading = true, aiProgress = 0.08f, aiStage = "正在读取红心歌曲", error = null)
             runCatching {
-                val seeds = api().likedSongs(500)
+                val seeds = api().likedSongs(uiState.loginStatus.uid, 500)
                 if (seeds.size < 5) error("红心歌曲不足 5 首，暂时无法生成可靠推荐")
                 uiState = uiState.copy(aiProgress = 0.34f, aiStage = "正在等待 DeepSeek 返回")
                 val recommendations = DeepSeekClient(getApplication()).recommend(seeds, 16)
@@ -1249,43 +1097,28 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     fun shufflePlayAiRecommendations() {
         val songs = uiState.aiRecommendations
         if (songs.isEmpty()) return
-        uiState = uiState.copy(
-            results = emptyList(),
-            libraryOpen = false,
-            resultsFromLibrary = false,
-            searching = false,
-            discoverOpen = false,
-            error = null,
-        )
+        showPlayer()
         PlaybackEngine.playShuffled(songs)
     }
 
     private fun applyEngineSnapshot(snapshot: PlaybackEngine.Snapshot) {
         val displaySong = snapshot.pendingSong ?: snapshot.currentSong
-        val palette = resolvePalette(displaySong, uiState.visualFx)
-        val switchingTracks = snapshot.pendingSong != null &&
-            snapshot.pendingSong.id != snapshot.currentSong?.id
-        val displayedLyrics = if (switchingTracks) emptyList() else snapshot.lyrics
-        val lyricsChanged = displayedLyrics != uiState.lyrics
-        // Record only committed current songs (not pending URL resolve), for 最近播放.
+        val palette = displaySong?.let(::songPalette) ?: VisualPalette()
+        val next = uiState.withQueue(snapshot)
+        val songChanged = next.currentSong != uiState.currentSong
+        // Record only committed songs for 最近播放.
+        if (displaySong == null) lastRecordedPlayKey = null
         val committed = snapshot.currentSong
         if (committed != null && snapshot.pendingSong == null) {
             val key = "${committed.provider}:${committed.id}"
             if (key != lastRecordedPlayKey) {
                 lastRecordedPlayKey = key
                 listenHistory.record(committed)
-                uiState = uiState.copy(recentPlays = listenHistory.load())
             }
         }
-        val nextCurrent = displaySong ?: uiState.currentSong
-        uiState = uiState.copy(
-            queue = snapshot.queue,
-            queueIndex = snapshot.queueIndex,
+        uiState = next.copy(
             canSkipNext = snapshot.canSkipNext,
             canSkipPrevious = snapshot.canSkipPrevious || player.currentPosition > 3_000L,
-            currentSong = nextCurrent,
-            songUrlInfo = snapshot.songUrlInfo ?: uiState.songUrlInfo,
-            lyrics = displayedLyrics,
             palette = palette,
             // Engine owns playback errors only — never clobber search/login/AI [error].
             playbackError = snapshot.error,
@@ -1293,11 +1126,8 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             preferredQuality = snapshot.quality,
             sleepTimerEndEpochMs = snapshot.sleepTimerEndEpochMs,
             playbackNotice = snapshot.notice,
-            currentSongLiked = nextCurrent?.id?.let { uiState.likedSongIds.contains(it) } == true,
         )
-        if (lyricsChanged) {
-            lastLyricIndex = -99
-        }
+        if (songChanged && displaySong != null && uiState.loginStatus.loggedIn) loadVisibleContent()
         syncPlaybackState()
     }
 
@@ -1307,17 +1137,18 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             while (isActive) {
                 delay(1400)
                 val status = runCatching { api().checkLoginQr(key) }.getOrNull() ?: continue
+                if (!isActive) return@launch
                 when {
                     status.loggedIn -> {
-                        // Land on home immediately so the login CTA is not shown again.
+                        accountJob?.cancel()
                         uiState = uiState.copy(
+                            accountChecked = true,
                             loginStatus = status,
                             loginQr = null,
                             error = null,
                             page = AppPage.HOME,
                         )
-                        loadHomeDiscover(force = true)
-                        refreshLikedIds()
+                        loadVisibleContent()
                         break
                     }
                     status.qrExpired -> {
@@ -1332,7 +1163,9 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
     }
 
     private fun syncPlaybackState() {
-        val position = (player.currentPosition.coerceAtLeast(0L) / 1000f)
+        val positionMs = player.currentPosition.coerceAtLeast(0L)
+        val anchorNs = if (player.isPlaying) System.nanoTime() else 0L
+        val position = positionMs / 1000f
         val durationMs = normalizedDurationMs()
         val duration = durationMs / 1000f
         val lyrics = uiState.lyrics
@@ -1341,29 +1174,6 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         val next = lyrics.getOrNull(idx + 1)
         val progress = LyricParser.lineProgress(current, next, position, duration)
 
-        if (idx != lastLyricIndex && idx >= 0) {
-            beatBurst = 1f
-            lastLyricIndex = idx
-        }
-        beatBurst *= 0.88f
-        val analyzed = AudioBeatAnalyzer.snapshot()
-        val mapDrive = if (player.isPlaying) BeatMapHub.sample(position) else BeatDrive.IDLE
-        val liveActive = player.isPlaying && analyzed.active
-        val liveBeat = if (liveActive) {
-            max(analyzed.pulse, analyzed.bass * 0.78f + analyzed.energy * 0.28f)
-        } else 0f
-        // Prefer the stronger of offline beatmap vs live PCM so covers always kick with the track.
-        val visualBeat = max(
-            beatBurst * 0.45f,
-            max(liveBeat, mapDrive.pulse),
-        )
-        val visualEnergy = if (liveActive || mapDrive.fromMap) {
-            max(if (liveActive) analyzed.energy else 0f, mapDrive.energy)
-        } else 0f
-        val visualBass = if (liveActive || mapDrive.fromMap) {
-            max(if (liveActive) analyzed.bass else 0f, mapDrive.bass)
-        } else 0f
-
         val info = uiState.songUrlInfo
         val engineSnap = PlaybackEngine.snapshot()
         uiState = uiState.copy(
@@ -1371,11 +1181,11 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
             nextLyric = next,
             lyricIndex = idx,
             lyricProgress = progress,
-            beatPulse = visualBeat.coerceIn(0f, 1.35f),
-            audioEnergy = visualEnergy.coerceIn(0f, 1.1f),
-            audioBass = visualBass.coerceIn(0f, 1.1f),
+            positionUs = positionMs * 1_000L,
+            positionAnchorNs = anchorNs,
+            playbackSpeed = player.playbackParameters.speed,
             canSkipNext = engineSnap.canSkipNext,
-            canSkipPrevious = engineSnap.canSkipPrevious || player.currentPosition > 3_000L,
+            canSkipPrevious = engineSnap.canSkipPrevious || positionMs > 3_000L,
             queue = engineSnap.queue,
             queueIndex = engineSnap.queueIndex,
             playback = PlaybackSnapshot(
@@ -1394,12 +1204,7 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
         return if (duration == C.TIME_UNSET || duration < 0L) 0L else duration
     }
 
-    private fun resolvePalette(song: Song?, fx: VisualFxSettings): VisualPalette {
-        fixedPalette(fx.colorMode)?.let { return it }
-        return song?.let { paletteForSong(it) } ?: uiState.palette
-    }
-
-    private fun paletteForSong(song: Song): VisualPalette {
+    private fun songPalette(song: Song): VisualPalette {
         val seed = abs((song.name + song.artist + song.cover).hashCode())
         val hue = (seed % 360).toFloat()
         val accent = hsv(hue, 0.58f, 1.0f)
@@ -1419,7 +1224,6 @@ class MineradioViewModel(application: Application) : AndroidViewModel(applicatio
 
     override fun onCleared() {
         loginPollJob?.cancel()
-        HandGestureEngine.stop()
         // Detach UI only — PlaybackEngine keeps the Player.Listener for auto-advance
         // while MineradioPlaybackService owns background transport.
         PlaybackEngine.removeListener(engineListener)

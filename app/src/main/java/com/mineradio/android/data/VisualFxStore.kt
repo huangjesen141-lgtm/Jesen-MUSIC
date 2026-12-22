@@ -3,49 +3,36 @@ package com.mineradio.android.data
 import android.content.Context
 import org.json.JSONObject
 
-/** Persist mobile visual DIY settings (Win localStorage fx archive lite). */
+enum class RhythmMode(val id: String, val label: String, val gain: Float) {
+    OFF("off", "关闭", 0f),
+    SOFT("soft", "柔和", 0.36f),
+    VIVID("vivid", "清晰", 1f);
+
+    companion object {
+        fun fromId(id: String) = entries.firstOrNull { it.id == id } ?: VIVID
+    }
+}
+
 internal class VisualFxStore(context: Context) {
     private val preferences =
-        context.applicationContext.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
+        context.applicationContext.getSharedPreferences("visual_fx", Context.MODE_PRIVATE)
 
-    fun load(): VisualFxSettings {
-        val raw = preferences.getString(KEY_JSON, null) ?: return VisualFxSettings.DEFAULT
-        return runCatching { decode(JSONObject(raw)) }.getOrDefault(VisualFxSettings.DEFAULT)
-    }
+    fun load(): RhythmMode = decode(preferences.getString(KEY_JSON, null))
 
-    fun save(settings: VisualFxSettings) {
-        preferences.edit().putString(KEY_JSON, encode(settings).toString()).apply()
+    fun save(mode: RhythmMode) {
+        preferences.edit().putString(KEY_JSON, encode(mode).toString()).apply()
     }
 
     companion object {
-        private const val PREFS = "visual_fx"
         private const val KEY_JSON = "settings_json"
 
-        fun encode(settings: VisualFxSettings): JSONObject =
-            JSONObject()
-                .put("preset", settings.preset.id)
-                .put("quality", settings.quality.id)
-                .put("colorMode", settings.colorMode.id)
-                .put("particles", settings.particlesEnabled)
-                .put("bloom", settings.bloomEnabled)
-                .put("lyricGlow", settings.lyricGlowEnabled)
-                .put("cinema", settings.cinemaShake)
-                .put("edge", settings.edgeHighlight)
-                .put("camGesture", settings.cameraGesture)
-                .put("intensity", settings.clampedIntensity.toDouble())
+        // Always rebuild the object so old presets and other retired keys cannot survive a save.
+        fun encode(mode: RhythmMode): JSONObject = JSONObject().put("rhythmMode", mode.id)
 
-        fun decode(o: JSONObject): VisualFxSettings =
-            VisualFxSettings(
-                preset = VisualPreset.fromId(o.optString("preset")),
-                quality = VisualQuality.fromId(o.optString("quality")),
-                colorMode = VisualColorMode.fromId(o.optString("colorMode")),
-                particlesEnabled = o.optBoolean("particles", true),
-                bloomEnabled = o.optBoolean("bloom", true),
-                lyricGlowEnabled = o.optBoolean("lyricGlow", true),
-                cinemaShake = o.optBoolean("cinema", false),
-                edgeHighlight = o.optBoolean("edge", false),
-                cameraGesture = o.optBoolean("camGesture", false),
-                intensity = o.optDouble("intensity", 0.85).toFloat().coerceIn(0.3f, 1.2f),
-            )
+        fun decode(raw: String?): RhythmMode {
+            if (raw.isNullOrBlank()) return RhythmMode.VIVID
+            return runCatching { RhythmMode.fromId(JSONObject(raw).optString("rhythmMode")) }
+                .getOrDefault(RhythmMode.VIVID)
+        }
     }
 }

@@ -8,8 +8,6 @@ import com.google.zxing.qrcode.QRCodeWriter
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import okhttp3.FormBody
-import okhttp3.HttpUrl
-import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import org.json.JSONArray
@@ -129,11 +127,13 @@ class MineradioApi(context: Context) {
     suspend fun loginStatus(): LoginStatus {
         val body = weapi("/api/w/nuser/account/get", JSONObject())
         val profile = body.optJSONObject("profile")
-        val loggedIn = body.optInt("code") == 200 && profile != null && profile.optLong("userId") > 0
+        val uid = profile?.optLong("userId") ?: 0L
+        val loggedIn = body.optInt("code") == 200 && uid > 0
         return LoginStatus(
             loggedIn = loggedIn,
+            uid = if (loggedIn) uid else 0L,
             nickname = profile?.optString("nickname").orEmpty(),
-            avatar = profile?.optString("avatarUrl").orEmpty(),
+            avatar = normalizeImageUrl(profile?.optString("avatarUrl").orEmpty()),
             vipLabel = if (loggedIn) "网易云" else "",
             message = body.optString("message"),
         )
@@ -152,7 +152,7 @@ class MineradioApi(context: Context) {
         val code = body.optInt("code")
         val message = body.optString("message")
         return when (code) {
-            803 -> loginStatus().copy(loggedIn = true, message = message, qrExpired = false)
+            803 -> loginStatus().copy(message = message, qrExpired = false)
             // 800 = unikey expired; keep polling would only burn battery/network.
             800 -> LoginStatus(
                 loggedIn = false,
@@ -163,9 +163,7 @@ class MineradioApi(context: Context) {
         }
     }
 
-    suspend fun userPlaylists(limit: Int = 60): List<Playlist> {
-        val account = weapi("/api/w/nuser/account/get", JSONObject())
-        val uid = account.optJSONObject("profile")?.optLong("userId") ?: 0L
+    suspend fun userPlaylists(uid: Long, limit: Int = 60): List<Playlist> {
         if (uid <= 0L) return emptyList()
         val body = weapi(
             "/api/user/playlist",
@@ -179,7 +177,7 @@ class MineradioApi(context: Context) {
                     Playlist(
                         id = item.optString("id"),
                         name = item.optString("name"),
-                        cover = item.optString("coverImgUrl"),
+                        cover = normalizeImageUrl(item.optString("coverImgUrl")),
                         trackCount = item.optInt("trackCount"),
                         specialType = item.optInt("specialType"),
                         subscribed = item.optBoolean("subscribed"),
@@ -196,9 +194,7 @@ class MineradioApi(context: Context) {
     }
 
     /** Unordered liked-song id set (Win `/api/song/like/check` via likelist). */
-    suspend fun likedSongIds(): Set<String> {
-        val account = weapi("/api/w/nuser/account/get", JSONObject())
-        val uid = account.optJSONObject("profile")?.optLong("userId") ?: 0L
+    suspend fun likedSongIds(uid: Long): Set<String> {
         if (uid <= 0L) return emptySet()
         val body = weapi("/api/song/like/get", JSONObject().put("uid", uid))
         val ids = body.optJSONArray("ids") ?: return emptySet()
@@ -251,7 +247,7 @@ class MineradioApi(context: Context) {
         return Playlist(
             id = pl.optString("id").ifBlank { pl.optLong("id").takeIf { it > 0L }?.toString().orEmpty() },
             name = pl.optString("name").ifBlank { trimmed },
-            cover = pl.optString("coverImgUrl"),
+            cover = normalizeImageUrl(pl.optString("coverImgUrl")),
             trackCount = pl.optInt("trackCount"),
             specialType = pl.optInt("specialType"),
             subscribed = false,
@@ -300,9 +296,7 @@ class MineradioApi(context: Context) {
     }
 
     /** Reads the account's special "liked music" playlist, preserving its order. */
-    suspend fun likedSongs(limit: Int = 500): List<Song> {
-        val account = weapi("/api/w/nuser/account/get", JSONObject())
-        val uid = account.optJSONObject("profile")?.optLong("userId") ?: 0L
+    suspend fun likedSongs(uid: Long, limit: Int = 500): List<Song> {
         if (uid <= 0L) throw IOException("请先登录网易云")
         val body = weapi(
             "/api/user/playlist",
@@ -381,26 +375,6 @@ class MineradioApi(context: Context) {
         return (private + public).filter { pl ->
             pl.id.isNotBlank() && pl.name.isNotBlank() && seen.add(pl.id)
         }.take(limit.coerceAtLeast(1))
-    }
-
-    /**
-     * Aggregated home discover payload (Win `/api/discover/home` subset, no podcasts).
-     */
-    suspend fun loadHomeDiscover(): HomeDiscover {
-        val status = loginStatus()
-        if (!status.loggedIn) {
-            return HomeDiscover(loggedIn = false, loaded = true)
-        }
-        val daily = runCatching { dailyRecommendSongs(12) }.getOrDefault(emptyList())
-        val fm = runCatching { personalFmSongs(12) }.getOrDefault(emptyList())
-        val playlists = runCatching { discoverPlaylists(10) }.getOrDefault(emptyList())
-        return HomeDiscover(
-            loggedIn = true,
-            dailySongs = daily,
-            privateFmSongs = fm,
-            recommendPlaylists = playlists,
-            loaded = true,
-        )
     }
 
     private suspend fun eapi(path: String, data: JSONObject, extraSuccessCodes: Set<Int> = emptySet()): JSONObject {
@@ -505,9 +479,9 @@ class MineradioApi(context: Context) {
                 for (j in 0 until artists.length()) artists.optJSONObject(j)?.optString("name")?.takeIf(String::isNotBlank)?.let(::add)
             }.joinToString(" / ")
             val album = track.optJSONObject("al") ?: track.optJSONObject("album")
-            val cover = album?.optString("picUrl").orEmpty()
-                .ifBlank { track.optString("albumPicUrl") }
-                .ifBlank { track.optString("picUrl") }
+            val cover = normalizeImageUrl(album?.optString("picUrl"))
+                .ifBlank { normalizeImageUrl(track.optString("albumPicUrl")) }
+                .ifBlank { normalizeImageUrl(track.optString("picUrl")) }
             add(Song(id, track.optString("name"), artist, cover, "netease"))
         }
     }
@@ -521,9 +495,9 @@ class MineradioApi(context: Context) {
                 item.optString("resourceId")
             }
             if (id.isBlank()) continue
-            val cover = item.optString("picUrl")
-                .ifBlank { item.optString("coverImgUrl") }
-                .ifBlank { item.optString("coverUrl") }
+            val cover = normalizeImageUrl(item.optString("picUrl"))
+                .ifBlank { normalizeImageUrl(item.optString("coverImgUrl")) }
+                .ifBlank { normalizeImageUrl(item.optString("coverUrl")) }
             add(
                 Playlist(
                     id = id,
@@ -557,11 +531,24 @@ class MineradioApi(context: Context) {
     }
 
     companion object {
+        /** Keep signed paths and queries byte-for-byte intact. Never treat API data as a local file. */
+        internal fun normalizeImageUrl(raw: String?): String {
+            val url = raw?.trim().orEmpty()
+            return when {
+                url.startsWith("https://") -> url
+                url.startsWith("http://", ignoreCase = true) ||
+                    url.startsWith("https://", ignoreCase = true) -> "https://" + url.substringAfter("://")
+                url.startsWith("//") -> "https:$url"
+                else -> ""
+            }
+        }
+
         private const val WEB_DOMAIN = "https://music.163.com"
         private const val INTERFACE_DOMAIN = "https://interface.music.163.com"
         private const val USER_AGENT = "NeteaseMusic/9.1.65.240927161425(9001065);Dalvik/2.1.0 (Linux; U; Android 14)"
         private val SUCCESS_CODES = setOf(200, 201, 302, 800, 801, 802, 803)
         private val sharedClient = OkHttpClient.Builder()
+            .followSslRedirects(false)
             .connectTimeout(12, TimeUnit.SECONDS)
             .readTimeout(25, TimeUnit.SECONDS)
             .build()

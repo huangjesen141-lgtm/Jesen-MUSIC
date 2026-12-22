@@ -2,181 +2,318 @@ package com.mineradio.android.player
 
 import android.content.Context
 import androidx.media3.common.C
-import androidx.media3.common.audio.AudioProcessor
-import androidx.media3.common.audio.BaseAudioProcessor
+import androidx.media3.common.Format
+import androidx.media3.common.MimeTypes
 import androidx.media3.common.util.UnstableApi
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.audio.AudioSink
-import androidx.media3.exoplayer.audio.DefaultAudioSink
+import androidx.media3.exoplayer.audio.ForwardingAudioSink
 import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import kotlin.math.PI
 import kotlin.math.abs
+import kotlin.math.exp
 import kotlin.math.max
 import kotlin.math.sqrt
 
-data class AudioBeatSnapshot(
-    val energy: Float = 0f,
-    val bass: Float = 0f,
-    val pulse: Float = 0f,
-    val active: Boolean = false,
-)
+/** Owned and reused by one rendering consumer. */
+internal class BeatSnapshot {
+    var pulse = 0f
+    var bass = 0f
+    var energy = 0f
+    var active = false
 
-/** Receives decoded PCM from Media3; no microphone/recording permission is required. */
-object AudioBeatAnalyzer {
-    @Volatile private var energy = 0f
-    @Volatile private var bass = 0f
-    @Volatile private var pulse = 0f
-    @Volatile private var updatedAtNs = 0L
+    fun clear() {
+        pulse = 0f
+        bass = 0f
+        energy = 0f
+        active = false
+    }
+}
 
-    internal fun update(nextEnergy: Float, nextBass: Float, onset: Float) {
-        // Faster attack, slower release so the cover "breathes" with the track.
-        val e = nextEnergy.coerceIn(0f, 1f)
-        val b = nextBass.coerceIn(0f, 1f)
-        energy += (e - energy) * if (e > energy) 0.55f else 0.18f
-        bass += (b - bass) * if (b > bass) 0.62f else 0.20f
-        pulse = max(pulse * 0.78f, onset.coerceIn(0f, 1.35f))
-        // Continuous body pulse even without discrete onset.
-        val body = (b * 0.85f + e * 0.35f).coerceIn(0f, 1.1f)
-        if (body > pulse) pulse += (body - pulse) * 0.28f
-        updatedAtNs = System.nanoTime()
+/**
+ * One Media3 playback thread writes PCM windows. The main thread only controls the
+ * requested generation and reads completed windows in media time, never decoder time.
+ */
+internal class AudioBeatAnalyzer {
+    companion object {
+        val shared = AudioBeatAnalyzer()
+        private const val CAPACITY = 256
+        private const val MASK = CAPACITY - 1
+        private const val ATTACK_US = 25_000L
+        private const val RELEASE_US = 185_000L
+        private const val REFRACTORY_US = 130_000L
+        private const val GAP_US = 2_000L
     }
 
-    fun snapshot(): AudioBeatSnapshot {
-        val ageSeconds = ((System.nanoTime() - updatedAtNs).coerceAtLeast(0L) / 1_000_000_000f)
-        val active = updatedAtNs != 0L && ageSeconds < 1.2f
-        return AudioBeatSnapshot(
-            energy = if (active) energy else 0f,
-            bass = if (active) bass else 0f,
-            pulse = if (active) (pulse - ageSeconds * 1.6f).coerceAtLeast(0f) else 0f,
-            active = active,
-        )
+    // 256 * (8 + 3 * 4) = 5,120 bytes. No buffer references or per-window objects.
+    private val times = LongArray(CAPACITY)
+    private val pulses = FloatArray(CAPACITY)
+    private val bassLevels = FloatArray(CAPACITY)
+    private val energies = FloatArray(CAPACITY)
+    private var head = 0
+    private var count = 0
+
+    // Odd request = enabled. Only the main thread changes this token. An in-flight
+    // callback can finish publishing its old generation but readers will reject it.
+    @Volatile internal var request = 0L
+        private set
+    private var writerRequest = 0L
+    @Volatile private var version = 0L // odd during a ring write or a reset
+
+    private var rate = 0
+    private var channels = 0
+    private var windowFrames = 0
+    private var alpha = 0f
+    private var originUs = C.TIME_UNSET
+    private var frames = 0L
+    private var inWindow = 0
+    private var lowByte = -1
+    private var channel = 0
+    private var monoSum = 0f
+    private var filtered = 0f
+    private var fullPower = 0.0
+    private var lowPower = 0.0
+    private var previousBass = 0f
+    private var baseline = 0f
+    private var bass = 0f
+    private var energy = 0f
+    private var onsetUs = C.TIME_UNSET
+    private var strength = 0f
+
+    fun setAnalysisEnabled(enabled: Boolean) {
+        if (enabled != (request and 1L != 0L)) request++
+    }
+
+    /** Immediate main-thread invalidation, including seeks from a MediaController. */
+    fun invalidate() {
+        request += 2L
+    }
+
+    @androidx.annotation.OptIn(markerClass = [UnstableApi::class])
+    internal fun configure(encoding: Int, sampleRate: Int, channelCount: Int) {
+        rate = if (encoding == C.ENCODING_PCM_16BIT && sampleRate in 1_000..768_000 &&
+            channelCount in 1..32
+        ) sampleRate else 0
+        channels = channelCount
+        windowFrames = (rate + 40) / 80 // 12.5 ms, independent of packet boundaries
+        alpha = if (rate == 0) 0f else (1.0 - exp(-2.0 * PI * 150.0 / rate)).toFloat()
+        flush()
+    }
+
+    /** Playback thread only. Keep the configured format across a flush. */
+    internal fun flush() {
+        version++
+        head = 0
+        count = 0
+        writerRequest = request
+        version++
+        originUs = C.TIME_UNSET
+        frames = 0
+        inWindow = 0
+        lowByte = -1
+        channel = 0
+        monoSum = 0f
+        filtered = 0f
+        fullPower = 0.0
+        lowPower = 0.0
+        previousBass = 0f
+        baseline = 0f
+        bass = 0f
+        energy = 0f
+        onsetUs = C.TIME_UNSET
+        strength = 0f
     }
 
     internal fun reset() {
-        energy = 0f
-        bass = 0f
-        pulse = 0f
-        updatedAtNs = 0L
+        rate = 0
+        flush()
     }
 
-    /** Soft reset on flush/seek — keep last envelope so UI does not go flat for a beat. */
-    internal fun softReset() {
-        pulse *= 0.35f
-        // Keep energy/bass and timestamp fresh enough to stay "active".
-        updatedAtNs = System.nanoTime()
+    /** Absolute little-endian reads leave position, limit and byte order untouched. */
+    internal fun consume(
+        buffer: ByteBuffer,
+        start: Int,
+        end: Int,
+        packetUs: Long,
+        priorBytes: Int,
+        token: Long = request,
+    ) {
+        if (token != request) return
+        if (rate == 0 || token and 1L == 0L || end <= start || packetUs == C.TIME_UNSET) return
+        val frameBytes = channels * 2
+        val firstUs = packetUs + (priorBytes / frameBytes) * 1_000_000L / rate
+        var i = start
+        if (writerRequest != token || originUs == C.TIME_UNSET ||
+            abs(firstUs - (originUs + frames * 1_000_000L / rate)) > GAP_US
+        ) {
+            flush()
+            if (writerRequest != token) return
+            // Re-enabling in the middle of a retried frame must not swap channels.
+            val partial = priorBytes % frameBytes
+            if (partial != 0) {
+                i += frameBytes - partial
+                if (i >= end) return
+            }
+            originUs = firstUs + if (partial == 0) 0L else 1_000_000L / rate
+        }
+
+        while (i < end) {
+            if (lowByte < 0) {
+                lowByte = buffer.get(i++).toInt() and 255
+                if (i == end) return
+            }
+            val sample = ((buffer.get(i++).toInt() shl 8) or lowByte) * (1f / 32768f)
+            lowByte = -1
+            fullPower += sample * sample
+            monoSum += sample
+            if (++channel < channels) continue
+            filtered += alpha * (monoSum / channels - filtered)
+            lowPower += filtered * filtered
+            monoSum = 0f
+            channel = 0
+            frames++
+            if (++inWindow == windowFrames) {
+                if (request != token) return
+                finishWindow(originUs + frames * 1_000_000L / rate)
+            }
+        }
+    }
+
+    private fun finishWindow(timeUs: Long) {
+        val rms = sqrt(fullPower / (windowFrames * channels)).toFloat()
+        val low = sqrt(lowPower / windowFrames).toFloat()
+        fullPower = 0.0
+        lowPower = 0.0
+        inWindow = 0
+
+        val audible = rms > 0.004f
+        val rise = low - previousBass - baseline * 0.18f
+        val startUs = timeUs - windowFrames * 1_000_000L / rate
+        if (audible && low > max(0.018f, baseline * 1.25f) && rise > 0.012f &&
+            (onsetUs == C.TIME_UNSET || startUs - onsetUs >= REFRACTORY_US)
+        ) {
+            onsetUs = startUs
+            strength = (rise / (baseline + 0.095f)).coerceIn(0.25f, 1f)
+        }
+        previousBass = low
+        baseline += (low - baseline) * 0.045f
+        val targetBass = if (audible) (low * 3.5f).coerceAtMost(1f) else 0f
+        val targetEnergy = if (audible) (rms * 2.8f).coerceAtMost(1f) else 0f
+        bass += (targetBass - bass) * if (targetBass > bass) 0.65f else 0.32f
+        energy += (targetEnergy - energy) * if (targetEnergy > energy) 0.6f else 0.32f
+        if (bass < 0.001f) bass = 0f
+        if (energy < 0.001f) energy = 0f
+
+        val age = timeUs - onsetUs
+        val phase = when {
+            onsetUs == C.TIME_UNSET || age >= ATTACK_US + RELEASE_US -> 0f
+            age < ATTACK_US -> age.toFloat() / ATTACK_US
+            else -> 1f - (age - ATTACK_US).toFloat() / RELEASE_US
+        }
+        version++
+        times[head] = timeUs
+        pulses[head] = strength * phase * phase * (3f - 2f * phase)
+        bassLevels[head] = bass
+        energies[head] = energy
+        head = (head + 1) and MASK
+        if (count < CAPACITY) count++
+        version++
+    }
+
+    /** Read a consistent pair of slots. Never wait for the writer or extrapolate future beats. */
+    fun sampleInto(playbackPositionUs: Long, out: BeatSnapshot) {
+        out.clear()
+        val token = request
+        if (token and 1L == 0L) return
+        var attempts = 0
+        while (attempts++ < 3) {
+            val before = version
+            if (before and 1L != 0L) continue
+            val size = count
+            if (size == 0 || token != writerRequest) return
+            val oldest = (head - size) and MASK
+            if (playbackPositionUs < times[oldest]) return
+            var lo = 0
+            var hi = size
+            while (hi - lo > 1) {
+                val mid = (lo + hi) ushr 1
+                if (times[(oldest + mid) and MASK] <= playbackPositionUs) lo = mid else hi = mid
+            }
+            val a = (oldest + lo) and MASK
+            val b = if (hi == size) a else (a + 1) and MASK
+            val age = playbackPositionUs - times[a]
+            val t = if (a == b) 0f else age.toFloat() / (times[b] - times[a]).coerceAtLeast(1L)
+            val fade = if (a == b) (1f - age.toFloat() / RELEASE_US).coerceIn(0f, 1f) else 1f
+            val pulse = (pulses[a] + (pulses[b] - pulses[a]) * t) * fade
+            val bass = (bassLevels[a] + (bassLevels[b] - bassLevels[a]) * t) * fade
+            val energy = (energies[a] + (energies[b] - energies[a]) * t) * fade
+            if (version == before && request == token) {
+                out.active = fade > 0f
+                out.pulse = pulse
+                out.bass = bass
+                out.energy = energy
+                return
+            }
+        }
     }
 }
 
 @UnstableApi
-internal class BeatAudioProcessor : BaseAudioProcessor() {
-    private var lowPass = 0f
-    private var averageBass = 0.04f
-    private var averageEnergy = 0.05f
-    private var lastOnsetNs = 0L
-    private var hopAccumSamples = 0
-    private var hopSumSquares = 0.0
-    private var hopBassSum = 0.0
-    private var hopPeak = 0f
-    private var hopSize = 882 // ~20ms @ 44.1k mono-equivalent samples
+internal class BeatAudioSink(
+    delegate: AudioSink,
+    private val analyzer: AudioBeatAnalyzer = AudioBeatAnalyzer.shared,
+) : ForwardingAudioSink(delegate) {
+    private var streamOffsetUs = 0L
+    private var priorBytes = 0
 
-    override fun onConfigure(inputAudioFormat: AudioProcessor.AudioFormat): AudioProcessor.AudioFormat {
-        if (inputAudioFormat.encoding != C.ENCODING_PCM_16BIT) {
-            throw AudioProcessor.UnhandledAudioFormatException(inputAudioFormat)
-        }
-        val rate = inputAudioFormat.sampleRate.takeIf { it > 0 } ?: 44_100
-        val channels = inputAudioFormat.channelCount.coerceAtLeast(1)
-        // ~20ms of interleaved PCM frames → hop frames for progressive beatmap.
-        hopSize = max(128, ((rate * BeatFrameBuffer.DEFAULT_HOP_SEC).toInt()) * channels)
-        return inputAudioFormat
+    override fun configure(inputFormat: Format, specifiedBufferSize: Int, outputChannels: IntArray?) {
+        super.configure(inputFormat, specifiedBufferSize, outputChannels)
+        priorBytes = 0
+        val encoding = if (inputFormat.sampleMimeType == MimeTypes.AUDIO_RAW) inputFormat.pcmEncoding else C.ENCODING_INVALID
+        analyzer.configure(encoding, inputFormat.sampleRate, inputFormat.channelCount)
     }
 
-    override fun queueInput(inputBuffer: ByteBuffer) {
-        val size = inputBuffer.remaining()
-        if (size <= 0) return
-        val samples = inputBuffer.duplicate().order(ByteOrder.LITTLE_ENDIAN)
-        var sumSquares = 0.0
-        var bassSum = 0.0
-        var peak = 0f
-        var count = 0
-        while (samples.remaining() >= 2) {
-            val sample = samples.short / 32768f
-            lowPass += (sample - lowPass) * 0.075f
-            val a = abs(sample)
-            val lb = abs(lowPass)
-            sumSquares += sample * sample
-            bassSum += lb
-            if (a > peak) peak = a
-            count++
-
-            hopSumSquares += sample * sample
-            hopBassSum += lb
-            if (lb > hopPeak) hopPeak = lb
-            hopAccumSamples++
-            if (hopAccumSamples >= hopSize) {
-                val hopRms = sqrt(hopSumSquares / hopAccumSamples).toFloat()
-                val hopBass = (hopBassSum / hopAccumSamples).toFloat()
-                // Feed progressive beatmap (no-op once offline map ready).
-                BeatMapHub.pushLiveFrame(
-                    rms = (hopRms * 3.4f).coerceIn(0f, 1f),
-                    bass = (hopBass * 5.0f + hopPeak * 1.2f).coerceIn(0f, 1f),
-                )
-                hopAccumSamples = 0
-                hopSumSquares = 0.0
-                hopBassSum = 0.0
-                hopPeak = 0f
-            }
-        }
-        if (count > 0) {
-            val rms = sqrt(sumSquares / count).toFloat()
-            val bassLevel = (bassSum / count).toFloat()
-            averageBass += (bassLevel - averageBass) * 0.04f
-            averageEnergy += (rms - averageEnergy) * 0.04f
-            val now = System.nanoTime()
-            val bassRatio = bassLevel / averageBass.coerceAtLeast(0.006f)
-            val energyRatio = rms / averageEnergy.coerceAtLeast(0.005f)
-            // Lower thresholds so mid-tempo pop also kicks the stage.
-            val onset = if (
-                (bassRatio > 1.28f || energyRatio > 1.38f) &&
-                bassLevel > 0.018f &&
-                now - lastOnsetNs > 120_000_000L
-            ) {
-                lastOnsetNs = now
-                val strength = max(bassRatio - 1f, energyRatio - 1f) * 0.95f + bassLevel * 2.2f
-                strength.coerceIn(0.40f, 1.35f)
-            } else {
-                0f
-            }
-            // Stronger gains so values routinely sit in 0.2–0.9 while music plays.
-            AudioBeatAnalyzer.update(
-                nextEnergy = (rms * 4.2f + peak * 0.8f).coerceIn(0f, 1f),
-                nextBass = (bassLevel * 6.5f + peak * 0.4f).coerceIn(0f, 1f),
-                onset = onset,
-            )
-        }
-        replaceOutputBuffer(size).apply {
-            put(inputBuffer)
-            flip()
+    override fun setOutputStreamOffsetUs(outputStreamOffsetUs: Long) {
+        super.setOutputStreamOffsetUs(outputStreamOffsetUs)
+        if (streamOffsetUs != outputStreamOffsetUs) {
+            streamOffsetUs = outputStreamOffsetUs
+            priorBytes = 0
+            analyzer.flush()
         }
     }
 
-    override fun onFlush() {
-        lowPass = 0f
-        // Keep adaptive floors partially so the next buffer still has context.
-        averageBass = (averageBass * 0.6f + 0.04f * 0.4f).coerceAtLeast(0.02f)
-        averageEnergy = (averageEnergy * 0.6f + 0.05f * 0.4f).coerceAtLeast(0.02f)
-        lastOnsetNs = 0L
-        hopAccumSamples = 0
-        hopSumSquares = 0.0
-        hopBassSum = 0.0
-        hopPeak = 0f
-        AudioBeatAnalyzer.softReset()
+    override fun handleBuffer(buffer: ByteBuffer, presentationTimeUs: Long, encodedAccessUnitCount: Int): Boolean {
+        // A seek or visibility change can race with the delegate's write.
+        val token = analyzer.request
+        val start = buffer.position()
+        val handled = super.handleBuffer(buffer, presentationTimeUs, encodedAccessUnitCount)
+        val end = buffer.position()
+        val consumed = end - start
+        if (consumed > 0 && presentationTimeUs != C.TIME_UNSET) {
+            analyzer.consume(buffer, start, end, presentationTimeUs - streamOffsetUs, priorBytes, token)
+        }
+        // On false Media3 resubmits the same packet with its original PTS and advanced position.
+        priorBytes = if (handled) 0 else priorBytes + consumed
+        return handled
     }
 
-    override fun onReset() {
-        onFlush()
-        averageBass = 0.04f
-        averageEnergy = 0.05f
-        AudioBeatAnalyzer.reset()
+    override fun handleDiscontinuity() {
+        priorBytes = 0
+        analyzer.flush()
+        super.handleDiscontinuity()
+    }
+
+    override fun flush() {
+        priorBytes = 0
+        analyzer.flush()
+        super.flush()
+    }
+
+    override fun reset() {
+        priorBytes = 0
+        streamOffsetUs = 0L
+        analyzer.reset()
+        super.reset()
     }
 }
 
@@ -186,13 +323,8 @@ internal class BeatRenderersFactory(context: Context) : DefaultRenderersFactory(
         context: Context,
         enableFloatOutput: Boolean,
         enableAudioTrackPlaybackParams: Boolean,
-    ): AudioSink {
-        // Float output / offload paths can skip or reshape PCM before processors;
-        // keep 16-bit software sink so BeatAudioProcessor always sees samples.
-        return DefaultAudioSink.Builder(context)
-            .setEnableFloatOutput(false)
-            .setEnableAudioTrackPlaybackParams(enableAudioTrackPlaybackParams)
-            .setAudioProcessors(arrayOf(BeatAudioProcessor()))
-            .build()
+    ): AudioSink? {
+        val sink = super.buildAudioSink(context, enableFloatOutput, enableAudioTrackPlaybackParams) ?: return null
+        return BeatAudioSink(sink)
     }
 }
